@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/internal/pins.sh
+mkdir -p build
+out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")
+docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --tmpfs /tmp:rw,exec,size=2g --tmpfs /out:rw,size=64m \
+  --cpus=2 --memory=4g --memory-swap=4g -e HOME=/tmp -e OMP_NUM_THREADS=1 \
+  -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1 -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 \
+  -v "$PWD/scripts:/src/scripts:ro" -v "$PWD/csrc/hc:/hc:ro" \
+  -v "$PWD/configs:/src/configs:ro" -v "$PWD/patches:/src/patches:ro" \
+  -v "$PWD/csrc:/src/csrc:ro" -v "$PWD/vllm_ascend:/src/vllm_ascend:ro" \
+  --entrypoint bash "$image" -ec 'python3 -B /src/scripts/internal/build.py >&2; tar -C /out -cf - .' | tar -C "$out" -xf -
+ln -sfnT "${out##*/}" build/qwen4-current

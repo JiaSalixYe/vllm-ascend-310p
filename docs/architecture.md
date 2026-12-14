@@ -1,0 +1,44 @@
+# 310P · Qwen4 源码导航与来源对照
+
+[部署指南](deployment.md) · [实测与限制](performance.md) · [第三方声明](../THIRD_PARTY_NOTICES.md)
+
+运行入口位于 [scripts](../scripts/)。依次使用 `build.sh`、`check_cpu.sh`、`serve.sh`。需要测吞吐时运行 `benchmark.py`。这些入口使用固定镜像，只读挂载维护中的源码与本地构建产物。
+
+## 上游版本和增量文件
+
+[versions.toml](../versions.toml) 固定两个上游提交和镜像 ID。仓库只保留 31 个 Python 适配文件、3 个修改过的 GDN 头文件、HC 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
+
+升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
+
+## 从哪里读代码
+
+| 目的 | 入口 |
+|---|---|
+| 检查容器实际加载哪些模块 | [挂载清单](../configs/mounts.txt)和[启动脚本](../scripts/serve.sh)。校验表位于同一 configs 目录 |
+| 查编译过程与本地校验 | [internal](../scripts/internal/) 存放构建实现和 CPU 用例，[hc](../csrc/hc/) 存放 HC 内核及运行时封装。Decode 的 split.cpp 和批量版本分别编译 |
+| 跟踪 QSA Prefill | [qsa_long.py](../vllm_ascend/_310p/models/qwen4_exp/qsa_long.py) 调用 [page_select.py](../vllm_ascend/_310p/models/qwen4_exp/page_select.py) 和 [prefill_slots.py](../vllm_ascend/_310p/models/qwen4_exp/prefill_slots.py)，布局不匹配时回退到 [qsa_fallback.py](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py) |
+| 跟踪 MTP 校验和缓存访问 | [verify.py](../vllm_ascend/_310p/models/qwen4_exp/verify.py)、[contiguous_kv.py](../vllm_ascend/_310p/models/qwen4_exp/contiguous_kv.py)、[replay_index.py](../vllm_ascend/_310p/models/qwen4_exp/replay_index.py) |
+| 查单序列约束、状态池和外部依赖 | [310P runner](../vllm_ascend/_310p/worker/v2/model_runner.py)、[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)、[vLLM 本体的 MTP 和 Prefill 补丁](../patches/qwen4-mtp.patch) |
+
+## PR #25587 和后续优化
+
+[zheng9976 的初始适配](https://github.com/vllm-project/vllm-ascend/pull/25587)提供了 Qwen4 在 310P 上运行的基础。这里按 [原七个补丁的末次提交](https://github.com/zheng9976/vllm-ascend/commit/8ac01b9c44c84dd53dac65223ef7297e6d7e7f05)核对，不随 PR 后续更新而变化。实测上游基线为 [7cb14fdba](https://github.com/vllm-project/vllm-ascend/commit/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a)。
+
+以下比较的是目录整理前的 P40 fast 源码，采用当时的路径。以运行时最终挂载文件、内核编译输入和打到 vLLM 本体的补丁结果为准。已排除打包时加的说明行、文档、构建脚本、日志、二进制和测试。源码存在于挂载目录中不代表每次请求都执行该分支。
+
+- PR 变更的 23 个路径中，初始适配副本有 22 个与 PR 逐字节相同。唯一不同的 `vllm_ascend/models/qwen4_exp/model.py` 含实测上游基线已有的变更，比较前先对齐该文件。
+- 去掉未挂载的 3 个测试，20 个实现路径中有 14 个与 PR 完全相同，包括配置注册、input_adapter、ple_embedding、mtp_speculator 等。其余 6 个见下表。
+- 在 PR 路径之外，另有 6 个已有文件发生变化，涉及路由、缓存清零、WY、两处 GDN 头文件和 vLLM 本体。还有 15 个新增路径，涉及 QSA、索引、缓存及 HC。单列的第 16 个新增路径是 PR 版 qsa_long.py 的完整回退副本。
+
+| 发生变化的位置 | 相对对齐后的初始适配增加 / 删除行数 | 主要差异 |
+|---|---:|---|
+| `_310p/models/qwen4_exp/qsa_long.py` | +163 / −54 | 分页、连续布局、Prefill 选组和长历史 Top-K |
+| `_310p/worker/v2/model_runner.py` | +83 / 0 | 状态池、页表和调度约束 |
+| `_310p/models/qwen4_exp/model_state.py` | +41 / −16 | 图重放、索引和状态管理 |
+| `models/qwen4_exp/model.py` | +20 / −1 | HC 接入和标量门控 |
+| `models/qwen4_exp/qsa.py` | +3 / −3 | 上下文及 MTP 准入 |
+| `csrc/attention/…/recurrent_gated_delta_rule_v310.h` | +6 / −4 | 状态舍入条件和同步。由上游头文件单独构建，表中只比较最终文本 |
+
+Python 路径省略 `vllm_ascend/`。按 Git Myers 行差异、关闭缩进启发式、保留空行和注释统计。在 20 个实现路径中，初始适配相对实测上游引入 1,429 行，P40 在原路径保留其中 1,351 行（94.5%）。移动、重复行和改写都影响匹配。把回退副本另存的 215 行剔除后，42 个路径合计增加 1,213 行、删除 119 行。新增行可能包含搬移、复用和生成代码，不能作为原创行数、版权份额或性能贡献比例。
+
+本次整理将 p26_stage、p39_linear 和 qsa_p4_reference 分别改名为 replay_index、contiguous_kv 和 qsa_fallback。去除了生成阶段的自复制代码以及已被导入覆盖的旧选组函数。回退实现保留原始版权和内容。

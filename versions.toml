@@ -1,0 +1,10 @@
+[vllm-ascend]
+repo = "https://github.com/vllm-project/vllm-ascend.git"
+commit = "7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a"
+
+[vllm]
+repo = "https://github.com/vllm-project/vllm.git"
+commit = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+
+[docker]
+image_id = "sha256:702a046d85ed440673618a066f8c4eb5b13d1d1ea5be586cb91d2b11e76106a2"

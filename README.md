@@ -1,0 +1,35 @@
+# vLLM Ascend for 310P
+
+**English** · [简体中文](README.zh.md)
+
+Community-driven vLLM-Ascend enhancements for Ascend 310P, focusing on extended model support, performance optimization and practical deployment.
+
+This repository contains the 310P overlay. The pinned Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image ID and both Git revisions. No separate upstream checkout or installation is needed.
+
+## Qwen4-35B-A3B W8A8 demo
+
+Run one text request at a time on two 310P3 chips in an Atlas 300I Duo. This branch uses TP2, MTP K=1 and private cache pages with prefix caching disabled.
+
+[Docker setup and weights](docs/deployment.md) · [Performance and limitations](docs/performance.md) · [Source map](docs/architecture.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+### Quick start
+
+Obtain the pinned image and checkpoint as described in the [deployment guide](docs/deployment.md) (Chinese). From the repository root, run
+
+```bash
+export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
+./scripts/build.sh
+./scripts/check_cpu.sh
+./scripts/serve.sh "$MODEL_DIR" --check
+./scripts/serve.sh "$MODEL_DIR"
+```
+
+The service listens on `http://127.0.0.1:8000`. Try the [API examples](docs/deployment.md#验证接口与停止) or run `python3 scripts/benchmark.py` for a single-request measurement.
+
+**Validation**　One short chat request passed on the original two-chip build. Shutdown logged cleanup errors. Long-context results come from earlier development runs. The reorganized version has only been checked offline.
+
+### Acknowledgements
+
+Thanks to [zheng9976](https://github.com/zheng9976) for the initial Qwen4 adaptation for Ascend 310P in [PR #25587](https://github.com/vllm-project/vllm-ascend/pull/25587), which provided the starting point for our subsequent development and optimization.
+
+We also thank [vLLM](https://github.com/vllm-project/vllm) and [vLLM Ascend](https://github.com/vllm-project/vllm-ascend) contributors, [OpenSensor](https://github.com/opensensor/vllm-ascend) for 310P operator research, the original GDN kernel authors at Tianjin University, Qwen and neusemi.
