@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+sha256sum --strict --quiet -c configs/overlay.sha256
 source scripts/internal/pins.sh
 mkdir -p build
 out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")

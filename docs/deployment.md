@@ -104,6 +104,12 @@ scripts/serve.sh "$MODEL_DIR" --check
 
 脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核并核对二进制及元数据。只有校验全部通过才会切换 `build/qwen4-current`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
+启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。仅提供模型目录会启动双芯服务。
+
+构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 31 个 Python 文件。构建输出按 [artifacts.sha256](../configs/artifacts.sha256) 核对 8 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
+
+如需回归测试，可在构建后执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
+
 ## 启动服务
 
 ```bash

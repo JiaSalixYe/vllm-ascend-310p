@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ $# -lt 1 || $# -gt 2 || -z ${1:-} || $1 == -* || ( $# == 2 && $2 != --check ) ]]; then
+  echo "Usage: $0 MODEL_DIR [--check]" >&2
+  exit 2
+fi
+model=$(realpath -e -- "$1")
 cd "$(dirname "$0")/.."
 configs="$PWD/configs"
 out=$(realpath -e build/qwen4-current)
-model=$(realpath -e "${1:?pass the local Qwen4-35B-A3B-w8a8 directory}")
-source scripts/internal/pins.sh
+sha256sum --strict --quiet -c configs/overlay.sha256
 base=/vllm-workspace/vllm-ascend
 vendor="$base/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend310p"
-(cd "$model" && sha256sum --quiet -c "$configs/model.sha256")
-(cd "$out" && sha256sum --quiet -c "$configs/artifacts.sha256")
+(cd "$model" && sha256sum --strict --quiet -c "$configs/model.sha256")
+(cd "$out" && sha256sum --strict --quiet -c "$configs/artifacts.sha256")
 for n in {1..21}; do
   printf -v shard 'quant_model_weights-%05d-of-00021.safetensors' "$n"
   test -s "$model/$shard" || { echo "Missing $shard" >&2; exit 1; }
@@ -19,11 +23,14 @@ while read -r rel; do
   test -e "$PWD/$rel"
   mounts+=(-v "$PWD/$rel:$base/$rel:ro")
 done < "$configs/mounts.txt"
-for op in chunk_fwd_o_vllm recurrent_gated_delta_rule_v310; do
-  for file in "$out/$op"/*.{json,o}; do
-    mounts+=(-v "$file:$vendor/$op/${file##*/}:ro")
-  done
-done
+# Mount only the GDN files covered by the checksum manifest.
+while read -r digest rel; do
+  case "$rel" in
+    chunk_fwd_o_vllm/*|recurrent_gated_delta_rule_v310/*)
+      mounts+=(-v "$out/$rel:$vendor/$rel:ro") ;;
+  esac
+done < "$configs/artifacts.sha256"
+source scripts/internal/pins.sh
 params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory=18g --memory-swap=18g
         -e ASCEND_VISIBLE_DEVICES=0,1 -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
         -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 -e OMP_NUM_THREADS=1 -e HOME=/tmp
