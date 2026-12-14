@@ -4,7 +4,7 @@
 
 Community-driven vLLM-Ascend enhancements for Ascend 310P, focusing on extended model support, performance optimization and practical deployment.
 
-This repository contains the 310P overlay. The pinned Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image ID and both Git revisions. No separate upstream checkout or installation is needed.
+This repository contains the 310P overlay. The pinned Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image digests and both Git revisions. No separate upstream checkout or installation is needed.
 
 ## Qwen4-35B-A3B W8A8 demo
 
@@ -18,13 +18,16 @@ Obtain the pinned image and checkpoint as described in the [deployment guide](do
 
 ```bash
 export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
-./scripts/build.sh
-./scripts/check_cpu.sh
-./scripts/serve.sh "$MODEL_DIR" --check
+./scripts/prepare.sh "$MODEL_DIR"
+```
+
+Preparation uses no NPU. Only after `Preparation passed`, with both chips idle and enough free RAM, start the service separately.
+
+```bash
 ./scripts/serve.sh "$MODEL_DIR"
 ```
 
-The service listens on `http://127.0.0.1:8000`. Try the [API examples](docs/deployment.md#验证接口与停止) or run `python3 scripts/benchmark.py` for a single-request measurement.
+From the repository root in a second terminal, run `python3 scripts/smoke.py` and expect `OK: qwen4 answered 42`. The service listens on `http://127.0.0.1:8000`. Try the [API examples](docs/deployment.md#验证接口与停止) or run `python3 scripts/benchmark.py` for a single-request measurement.
 
 **Validation**　One short chat request passed on the original two-chip build. Shutdown logged cleanup errors. Long-context results come from earlier development runs. The reorganized version has only been checked offline.
 

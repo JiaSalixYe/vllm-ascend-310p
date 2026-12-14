@@ -2,11 +2,11 @@
 
 [部署指南](deployment.md) · [实测与限制](performance.md) · [第三方声明](../THIRD_PARTY_NOTICES.md)
 
-运行入口位于 [scripts](../scripts/)。依次使用 `build.sh`、`check_cpu.sh`、`serve.sh`。需要测吞吐时运行 `benchmark.py`。这些入口使用固定镜像，只读挂载维护中的源码与本地构建产物。
+运行入口位于 [scripts](../scripts/)。先用 `prepare.sh` 检查权重、构建及运行 CPU 测试，再用 `serve.sh` 启动，最后从宿主机执行 `python3 scripts/smoke.py`。需要测吞吐时运行 `benchmark.py`。这些入口使用固定镜像，只读挂载维护中的源码与本地构建产物。
 
 ## 上游版本和增量文件
 
-[versions.toml](../versions.toml) 固定两个上游提交和镜像 ID。仓库只保留 31 个 Python 适配文件、3 个修改过的 GDN 头文件、HC 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
+[versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 31 个 Python 适配文件、3 个修改过的 GDN 头文件、HC 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
 
 升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
 

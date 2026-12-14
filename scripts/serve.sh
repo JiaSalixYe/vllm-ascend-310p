@@ -13,10 +13,7 @@ base=/vllm-workspace/vllm-ascend
 vendor="$base/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend310p"
 (cd "$model" && sha256sum --strict --quiet -c "$configs/model.sha256")
 (cd "$out" && sha256sum --strict --quiet -c "$configs/artifacts.sha256")
-for n in {1..21}; do
-  printf -v shard 'quant_model_weights-%05d-of-00021.safetensors' "$n"
-  test -s "$model/$shard" || { echo "Missing $shard" >&2; exit 1; }
-done
+python3 scripts/internal/weights.py "$model" --size-only
 mounts=(-v "$model:/models:ro" -v "$out/hc:/hc:ro"
         -v "$out/model.py:/vllm-workspace/vllm/vllm/models/qwen4_exp/amd/model.py:ro")
 while read -r rel; do

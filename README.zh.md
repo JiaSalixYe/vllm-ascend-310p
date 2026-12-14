@@ -4,7 +4,7 @@
 
 面向昇腾 310P 的 vLLM-Ascend 社区增强版，专注于模型适配、极致性能优化与实际部署。
 
-本仓库只提供增量适配。上游 vLLM-Ascend 和 vLLM 源码由固定 Docker 镜像提供。[versions.toml](versions.toml) 记录镜像 ID 和两个项目的完整提交号，无需另行克隆或安装上游。
+本仓库只提供增量适配。上游 vLLM-Ascend 和 vLLM 源码由固定 Docker 镜像提供。[versions.toml](versions.toml) 记录镜像摘要和两个项目的完整提交号，无需另行克隆或安装上游。
 
 ## Qwen4-35B-A3B W8A8 演示版
 
@@ -18,13 +18,16 @@
 
 ```bash
 export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
-./scripts/build.sh
-./scripts/check_cpu.sh
-./scripts/serve.sh "$MODEL_DIR" --check
+./scripts/prepare.sh "$MODEL_DIR"
+```
+
+准备阶段不占用 NPU。仅在看到 `Preparation passed`、确认两芯空闲且内存充足后，单独运行以下命令。
+
+```bash
 ./scripts/serve.sh "$MODEL_DIR"
 ```
 
-服务监听 `http://127.0.0.1:8000`。使用 [API 示例](docs/deployment.md#验证接口与停止)验证，使用 `python3 scripts/benchmark.py` 测量单请求性能。
+在另一个终端从仓库根目录执行 `python3 scripts/smoke.py`，预期显示 `OK: qwen4 answered 42`。服务监听 `http://127.0.0.1:8000`。使用 [API 示例](docs/deployment.md#验证接口与停止)验证，使用 `python3 scripts/benchmark.py` 测量单请求性能。
 
 **验证范围**　初版已通过一次双芯短请求，停服时出现清理错误。长上下文数据来自早期开发环境。目录整理后做了离线验证，尚未重新上卡。
 
