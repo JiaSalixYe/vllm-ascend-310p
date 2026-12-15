@@ -14,3 +14,4 @@ vllm_ascend/models/qwen4_exp/hc_fused.py
 vllm_ascend/models/qwen4_exp/input_adapter.py
 vllm_ascend/patch/platform/__init__.py
 vllm_ascend/patch/platform/patch_qwen4_moe_config.py
+vllm_ascend/_310p/quantization/methods/w8a8_dynamic.py

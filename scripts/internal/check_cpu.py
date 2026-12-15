@@ -10,12 +10,183 @@ from types import SimpleNamespace as NS
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "vllm_ascend/_310p/models"))
-from qwen4_exp import qsa_long as impl
+from qwen4_exp import draft, prefill, qsa_long as impl
+from unittest.mock import patch
 
 torch.set_num_threads(1)
 
 
+def helpers(path, *names):
+    # Load only the production functions, without importing the NPU backend.
+    import ast
+    source = Path(__file__).resolve().parents[2] / "vllm_ascend/_310p" / path
+    module = ast.parse(source.read_text())
+    module.body = [f for f in module.body if isinstance(f, ast.FunctionDef) and f.name in names]
+    scope = {"torch": torch}
+    exec(compile(module, str(source), "exec"), scope)
+    return scope
+
+
+class PrecisionTest(unittest.TestCase):
+    def test_router_rounding(self):
+        f = helpers("fused_moe/grouped_topk_router.py", "_p96_rounded", "_qwen4_top8")
+        rng = torch.Generator().manual_seed(96)
+        for n in (3, 255, 256, 1023, 1024, 3863, 4096):
+            x = torch.randn(n, 256, generator=rng).half()
+            x[0].zero_()
+            weights, ids = x.float().softmax(-1).half().topk(8, dim=-1)
+            got = f["_qwen4_top8"](x, k=8) if n <= 1024 else f["_p96_rounded"](x)
+            self.assertTrue(torch.equal(got[0], weights))
+            self.assertTrue(torch.equal(got[1], ids.int()))
+
+    def test_moe_prefill_guard(self):
+        from unittest.mock import Mock
+
+        scope = helpers("quantization/methods/w8a8_dynamic.py", "_project")
+        scope["torch_npu"] = native = Mock()
+        project = scope["_project"]
+        model = "vllm_ascend._310p.models.qwen4_exp"
+        args = dict(x=torch.empty(30720, 256, device="meta", dtype=torch.float16),
+                    quantized_weight=torch.empty(0), weight_scale=None, group_list=None, quant_mode="pertoken")
+        with patch.dict(sys.modules, {model: NS(prefill=prefill)}):
+            project(**args)
+            with patch.dict(os.environ, QWEN4_PREFILL="p96"), prefill.target_scope():
+                project(**args)
+            with patch.dict(os.environ, QWEN4_PREFILL="p101"), prefill.target_scope():
+                project(**dict(args, x=torch.empty(2, 2048)))
+                with self.assertRaises(ValueError):
+                    project(**args)
+            self.assertEqual(native.npu_quant_grouped_matmul_dequant.call_count, 3)
+
+    def test_gdn_tail(self):
+        run = helpers("attention/gdn_310.py", "_bounded_prefill")["_bounded_prefill"]
+        def chunk(**params):
+            return params["v"], params["initial_state"] + params["v"].size(1)
+        def step(q, k, v, g, beta, state, ssm_state_indices, **kwargs):
+            self.assertEqual(ssm_state_indices.item(), 1)
+            state[1].add_(1)
+            return v
+        for n in (1, 63, 64, 65, 127, 128, 129):
+            seq = torch.arange(n).view(1, n)
+            initial = torch.zeros(1, 16, 128, 128, dtype=torch.float16)
+            with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: False), create=True):
+                y, state = run(chunk, step, q=seq, k=seq, v=seq, g=seq, beta=seq, initial_state=initial,
+                               cu_seqlens=torch.tensor([0, n]), head_first=False, output_final_state=True,
+                               use_qk_l2norm_in_kernel=True)
+            self.assertTrue(torch.equal(y, seq))
+            self.assertTrue(bool((state == n).all()))
+            self.assertFalse(bool(initial.any()))
+
+
 class QSATest(unittest.TestCase):
+    def test_scope_and_dispatch(self):
+        mode = prefill.tile_mode
+        with patch.dict(os.environ, QWEN4_PREFILL="p96"):
+            self.assertIsNone(mode(16384, 20480, 0, 4096))
+            with self.assertRaises(RuntimeError), prefill.target_scope():
+                self.assertEqual(mode(2048, 4096, 2048, 4096), "pv49")
+                self.assertEqual(mode(12288, 16384, 0, 4096), "pipe53")
+                self.assertEqual(mode(16384, 20480, 0, 4096), "pipe53")
+                self.assertEqual(mode(61440, 65280, 0, 3840), "pipe53")
+                self.assertEqual(mode(61440, 65536, 0, 4096), "pipe53")
+                self.assertEqual(mode(65536, 69632, 0, 4096), "shared")
+                self.assertIsNone(mode(2049, 4097, 0, 2048))
+                raise RuntimeError("abort prefill")
+            self.assertIsNone(mode(16384, 20480, 0, 4096))
+
+    def test_tp2_groups(self):
+        for n in (3840, 4096):
+            def select(i, end):
+                return torch.arange(i, end, dtype=torch.int32)[:, None].expand(end - i, 512)
+
+            def gather(buf, local, group):
+                for rank in range(2):
+                    pieces = [select(i, i + 32) for lo, hi in prefill.rank_ranges(n, rank) for i in range(lo, hi, 32)]
+                    part = torch.cat(pieces)
+                    if rank == 0:
+                        torch.testing.assert_close(part, local)
+                    buf.chunk(2)[rank].copy_(part)
+
+            group = NS(get_tp_group=lambda: NS(device_group=object()))
+            with patch.dict(sys.modules, {"vllm.distributed": group}), \
+                    patch.object(torch.distributed, "get_world_size", return_value=2), \
+                    patch.object(torch.distributed, "get_rank", return_value=0), \
+                    patch.object(torch.distributed, "all_gather_into_tensor", gather):
+                result = torch.cat(prefill.shared_groups(n, select))
+                wide = torch.cat(prefill.shared_groups(n, select, width=128))
+                torch.testing.assert_close(wide, result)
+            torch.testing.assert_close(result[:, 0], torch.arange(n, dtype=torch.int32))
+
+    def test_aligned_prefill(self):
+        for mode in ("p96-base", "p96", "p101"):
+            with patch.dict(os.environ, QWEN4_PREFILL=mode), prefill.target_scope():
+                self.assertEqual(prefill.moe_enabled(), mode == "p101")
+                self.assertEqual(prefill.row_hc(1920), mode != "p96-base")
+                self.assertFalse(prefill.row_hc(1024))
+                self.assertEqual(prefill.tile_mode(4096, 8192, 0, 4096), "pipe53")
+                self.assertEqual(prefill.tile_mode(65536, 69632, 0, 4096), "shared")
+                with patch.object(prefill, "_kernel", return_value=lambda *args: None):
+                    q = torch.zeros(256, 256, dtype=torch.float16)
+                    scores = prefill.sparse_qk(q, q, q)
+                    self.assertEqual(scores.shape, (32, 8, 2064))
+                    prefill.apply_pv("pipe53", scores, q, q, q)
+            self.assertFalse(prefill.optimized())
+
+    def test_selector_visibility(self):
+        # Query row 0 can see only 512 complete groups. Later rows see more.
+        q = torch.ones(128, 1, 1)
+        k = torch.arange(544, dtype=torch.float32).view(-1, 1)
+        logical = list(range(2048, 2176))
+        seen = (torch.tensor(logical) + 1) // 4
+        def local(n, select, width):
+            self.assertEqual(width, 128)
+            return select(0, n)
+        with patch.dict(os.environ, QWEN4_PREFILL="p96"), prefill.target_scope(), \
+                patch.object(prefill, "shared_groups", local):
+            for _ in range(2):
+                ids = prefill.select_groups(q, k, seen, torch.arange(544), logical, 128)
+                expected = seen[:, None] - 512 + torch.arange(512)
+                torch.testing.assert_close(ids.long().sort().values, expected)
+        self.assertIsNone(prefill._target.get())
+
+    def test_draft_tail_excludes_final_and_padded(self):
+        b = NS(num_reqs=1, num_reqs_after_padding=1, num_tokens=4096, num_tokens_after_padding=4096,
+               num_draft_tokens=0, is_prefilling_np=[True], num_scheduled_tokens=[4096],
+               query_start_loc_np=[0,4096], num_computed_tokens_np=[4096], prefill_len_np=[8193],
+               seq_lens_np=[8192])
+        spec = NS(input_batch=b, num_speculative_steps=1, pcp_manager=None, _eplb_dummy_run=False, use_dcp=False)
+        args = ([0, 4096], list(range(4096, 8192)), True, 0, 4096)
+        with draft.tail_scope(spec):
+            self.assertEqual(draft.query_start(*args), 4064)
+            with self.assertRaises(ValueError):
+                draft.query_start(*args)
+        self.assertEqual(draft.query_start(*args), 0)
+        for changes in (dict(prefill_len_np=[8192]), dict(num_tokens_after_padding=8192),
+                        dict(num_draft_tokens=1), dict(is_dummy=True), dict(num_reqs=2)):
+            with patch.multiple(b, create=True, **changes), draft.tail_scope(spec):
+                self.assertEqual(draft.query_start(*args), 0)
+
+    def test_shortlist_reranks_only_draft_candidates(self):
+        scores = torch.arange(64, dtype=torch.float16)[None, :]
+        rows = -scores.T.contiguous()
+        with patch.object(draft, "project", return_value=scores):
+            result = draft.shortlist(torch.ones(1, 1, dtype=torch.float16), None, None, rows)
+        self.assertEqual(result.argmax().item(), 32)
+        self.assertTrue(result[0, :32].isneginf().all())
+        torch.testing.assert_close(result[0, 32:], rows[32:, 0])
+
+    def test_group_table(self):
+        ids = torch.arange(512, dtype=torch.int32).expand(32, 512)
+        tail = torch.arange(32, dtype=torch.int32) + 512
+        groups = prefill.group_table(ids, tail)
+        self.assertTrue(groups.is_contiguous())
+        self.assertEqual(groups.shape, (32, 520))
+        torch.testing.assert_close(groups[:, :512], ids)
+        torch.testing.assert_close(groups[:, 512], tail)
+        self.assertEqual(groups[:, 513:].count_nonzero().item(), 0)
+        with self.assertRaises(ValueError):
+            prefill.group_table(ids.long(), tail)
+
     def test_pruned_group_top(self):
         # Distinct scores avoid assuming any hardware-specific ordering of ties.
         n = 20480

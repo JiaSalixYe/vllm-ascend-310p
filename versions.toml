@@ -10,3 +10,7 @@ commit = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
 image_id = "sha256:702a046d85ed440673618a066f8c4eb5b13d1d1ea5be586cb91d2b11e76106a2"
 repository = "quay.io/ascend/vllm-ascend"
 amd64_manifest = "sha256:b44fddb6f4aa6ccd567cf82e7639e459cfe4ea5fa421d95bad1467b514d9dfd9"
+
+[ops-transformer]
+repo = "https://atomgit.com/cann/ops-transformer.git"
+commit = "026e530aebf4d77a41bf2eeb8d0dfff32d9ee6ce"

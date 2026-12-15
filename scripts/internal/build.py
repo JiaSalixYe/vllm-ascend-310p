@@ -29,7 +29,7 @@ def prepare_model():
     model.parent.mkdir(parents=True)
     shutil.copyfile(source, model)
     subprocess.run(['git', 'apply', str(repo / 'patches/qwen4-mtp.patch')], check=True)
-    check(model, 'fd71845ed5bdd56d1fb79f821ac6427453467d98390bb24e18a238ba0c9eb8d3')
+    check(model, 'ec99403d092a673000e48c0adad2a7c2f37a8fe82ac09c18ca28921a8d375a50')
     shutil.copyfile(model, out / 'model.py')
     for rel in (configs / 'mounts.txt').read_text().splitlines():
         path = repo / rel
@@ -37,9 +37,19 @@ def prepare_model():
             compile(file.read_bytes(), str(file), 'exec')
 
 
-def build_hc():
+def compile_kernel(src, flags, obj):
     root = Path(os.environ['ASCEND_HOME_PATH'])
     tik = root / 'compiler/tikcpp/tikcfw'
+    subprocess.run(['ccec', *flags, '-xcce', '-O2', '-std=c++17', '--cce-aicore-only',
+                    '--cce-aicore-arch=dav-m200', '-I'+str(tik), '-I'+str(tik/'impl'),
+                    '-I'+str(tik/'interface'), '-I'+str(root/'include'), '--cce-mask-opt',
+                    '-mllvm', '-cce-aicore-fp-ceiling=2', '-mllvm', '-cce-aicore-record-overflow=false',
+                    '-mllvm', '-cce-aicore-mask-opt=false', '-c', src, '-o', 'hc.rel'], check=True)
+    subprocess.run(['ld.lld', '-m', 'aicorelinux', '-Ttext=0', 'hc.rel', '-static', '-o', 'hc.o'], check=True)
+    shutil.copyfile('hc.o', out / 'hc' / obj)
+
+
+def build_hc():
     for batch in (False, True):
         for part in ('gate', 'square', 'affine'):
             src = '/hc/hc.cpp' if part == 'gate' else '/hc/split.cpp'
@@ -48,13 +58,36 @@ def build_hc():
             name = ('batch_' if batch else '') + part
             obj = 'hc4.o' if name == 'gate' else name + '.o'
             flags = (['-DHC_AFFINE'] if part == 'affine' else []) + (['-DHC_BATCH'] if batch else [])
-            subprocess.run(['ccec', *flags, '-xcce', '-O2', '-std=c++17', '--cce-aicore-only',
-                            '--cce-aicore-arch=dav-m200', '-I'+str(tik), '-I'+str(tik/'impl'),
-                            '-I'+str(tik/'interface'), '-I'+str(root/'include'), '--cce-mask-opt',
-                            '-mllvm', '-cce-aicore-fp-ceiling=2', '-mllvm', '-cce-aicore-record-overflow=false',
-                            '-mllvm', '-cce-aicore-mask-opt=false', '-c', src, '-o', 'hc.rel'], check=True)
-            subprocess.run(['ld.lld', '-m', 'aicorelinux', '-Ttext=0', 'hc.rel', '-static', '-o', 'hc.o'], check=True)
-            shutil.copyfile('hc.o', out / 'hc' / obj)
+            compile_kernel(src, flags, obj)
+    # CCEC embeds the source basename in the ELF symbol table.
+    for source, name in (("pv", "pv49"), ("pipe", "pipe53"), ("wy", "wy54"),
+                         ("conv", "conv66"), ("row", "row80"), ("score", "score83")):
+        compile_kernel(str(repo / "csrc/prefill" / (source + ".cpp")), [], name + ".o")
+
+
+def build_moe():
+    src = repo / "csrc/moe/prefill"
+    for line in (src / "headers.sha256").read_text().splitlines():
+        digest, name = line.split()
+        shutil.copyfile(Path("/gmm98") / name, work / name)
+        check(work / name, digest)
+
+    def replace_section(header, start, end, fragment):
+        path = work / ("quant_grouped_matmul_dequant_phase_" + header + ".h")
+        text = path.read_text()
+        left = text.index(start)
+        right = text.index(end, left)
+        path.write_text(text[:left] + (src / fragment).read_text() + text[right:])
+
+    replace_section("mm", "    // NZ->ND scatter", "    // ---- MTE3: UB -> GM", "epilogue.inc")
+    shutil.copyfile(src / "down.cpp", work / "down.cpp")
+    compile_kernel(str(work / "down.cpp"), [], "down98.o")
+    replace_section("x", "    // Per-row single-rounding DynamicQuant", "\n}", "quant.inc")
+    shutil.copyfile(src / "up.cpp", work / "up.cpp")
+    compile_kernel(str(work / "up.cpp"), [], "up100.o")
+    for line in (configs / "moe.sha256").read_text().splitlines():
+        digest, path = line.split()
+        check(out / path, digest)
 
 
 def build_gdn(name, stem, source, headers):
@@ -85,6 +118,8 @@ if __name__ == '__main__':
     prepare_model()
     shutil.copytree('/hc', out / 'hc')
     build_hc()
+    if os.getenv("BUILD_MOE") == "1":
+        build_moe()
     shutil.copytree(binary/'src/ascendc/common', work/'src/ascendc/common')
     build_gdn('chunk_fwd_o_vllm', 'ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53', 'moe',
               ['arch20/gemm/kernel/gdn_fwd_o_kernel.hpp',

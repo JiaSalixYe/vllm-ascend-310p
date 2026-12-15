@@ -1,0 +1,37 @@
+[
+  {
+    "name": "warm",
+    "input": 240,
+    "output": 16,
+    "prompt_sha256": "9fa916b324428ffce63a6c311a8760dbbf7d2029687c38f235f87f65a596279d",
+    "output_sha256": "5e91f19f115a5e2470c71148a02c06cd5108ceca006a1a99248149eeead14ad3"
+  },
+  {
+    "name": "station",
+    "input": 16128,
+    "output": 16,
+    "prompt_sha256": "a88ee6e08712e590cde3b19f4b024c339cf5ddfe512625f98356378c512f5c8f",
+    "output_sha256": "3951804608ef1876ed30c8341a6ac6337b4a5608382a6eefaee510a728b45158"
+  },
+  {
+    "name": "full",
+    "input": 261888,
+    "output": 256,
+    "prompt_sha256": "0bc9f2dc8e33d74ce0afb92197553d4b4cb42f75a408c2f89f5d269e8e56a469",
+    "output_sha256": "79c64e64e3354b00eb2e9d728261ebd6c950694a6ea4866284f347d65ae826cf"
+  },
+  {
+    "name": "reset",
+    "input": 240,
+    "output": 16,
+    "prompt_sha256": "9fa916b324428ffce63a6c311a8760dbbf7d2029687c38f235f87f65a596279d",
+    "output_sha256": "5e91f19f115a5e2470c71148a02c06cd5108ceca006a1a99248149eeead14ad3"
+  },
+  {
+    "name": "long",
+    "input": 4096,
+    "output": 4096,
+    "prompt_sha256": "f89660d56c816f9686e2d4b68d34b0a5dd9ebc91c01c74ae7dd32e6f50b9ffa5",
+    "output_sha256": "91e4a6f5f9d650c96b0afefb66216f86b80b24bc7ef57d74a7e97ad7537dc4f6"
+  }
+]

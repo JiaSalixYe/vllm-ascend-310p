@@ -148,7 +148,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
         def _scalar_gate(gate):
             original=gate.forward
             def forward(x):
-                if (x.shape not in ((1,2048),(2,2048)) or x.dtype!=torch.float16 or
+                if (x.ndim!=2 or x.shape[1]!=2048 or x.shape[0]>128 or x.dtype!=torch.float16 or
                         gate.weight.shape!=(1,2048) or gate.weight.dtype!=x.dtype or
                         gate.bias is not None):
                     return original(x)

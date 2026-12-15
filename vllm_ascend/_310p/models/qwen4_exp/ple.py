@@ -7,6 +7,8 @@ import math
 
 import torch
 
+from . import prefill
+
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
 
 
@@ -72,12 +74,18 @@ def ple_gate(
     key_norm = grouped_gemma_rmsnorm(key, norm_key_w, eps, streams).unflatten(-1, (streams, width))
     query_norm = grouped_gemma_rmsnorm(hidden, norm_query_w, eps, streams).unflatten(-1, (streams, width))
     dtype = value.dtype
-    products = (key_norm.float() * query_norm.float()).to(dtype)
+    fast = (hidden.shape in ((3840, 8192), (4096, 8192)) and key.shape == hidden.shape
+            and value.shape == (hidden.shape[0], 2048) and key.dtype == hidden.dtype == dtype == torch.float16
+            and prefill.optimized())
+    products = key_norm * query_norm if fast else (key_norm.float() * query_norm.float()).to(dtype)
     dot = products.float().sum(dim=-1).to(dtype).float() / math.sqrt(width)
     dot = dot.to(dtype).float()
     magnitude = dot.abs().clamp_min(1e-6).sqrt().to(dtype)
     gate = torch.sigmoid(dot.sign() * magnitude.float()).to(dtype)
-    gated = (gate.float().unsqueeze(-1) * value.float().unsqueeze(-2)).to(dtype).flatten(-2)
+    if fast:
+        gated = (gate.unsqueeze(-1) * value.unsqueeze(-2)).flatten(-2)
+    else:
+        gated = (gate.float().unsqueeze(-1) * value.float().unsqueeze(-2)).to(dtype).flatten(-2)
     return gated, grouped_gemma_rmsnorm(gated, norm_conv_w, eps, streams)
 
 
@@ -152,8 +160,11 @@ def ple_conv(
             else:
                 history = tokens.new_zeros((history_size, channels))
             sequence = torch.cat((history, tokens), dim=0)
-            windows = sequence.unfold(0, history_size + 1, 1)[..., ::dilation]
-            conv = (windows.float() * conv_weights.float()).sum(dim=-1).to(inputs.dtype)
+            if mode == "prefill" and prefill.conv_eligible(sequence, conv_weights, end-start, dilation):
+                conv = prefill.convolve(sequence, conv_weights, end-start)
+            else:
+                windows = sequence.unfold(0, history_size + 1, 1)[..., ::dilation]
+                conv = (windows.float() * conv_weights.float()).sum(dim=-1).to(inputs.dtype)
             activated = torch.nn.functional.silu(conv.float()).to(inputs.dtype)
             if slot != NULL_BLOCK_ID and history_size:
                 if speculative:

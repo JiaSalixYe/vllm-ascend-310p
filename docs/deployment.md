@@ -126,7 +126,7 @@ du -sh "$MODEL_DIR"
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-**通过标准**　看到 `Verified shard 21/21`、7 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
+**通过标准**　看到 `Verified shard 21/21`、17 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
 ### 部署原理
 
@@ -135,11 +135,11 @@ du -sh "$MODEL_DIR"
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
 4. 手动启动时，Docker 将适配文件只读覆盖到镜像的上游路径。停止并删除临时容器后，基础镜像和宿主模型目录都保持原样。
 
-脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核并核对二进制及元数据。只有校验全部通过才会切换 `build/qwen4-current`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
+脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。只有校验全部通过才会切换 `build/qwen4-current`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
 启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。仅提供模型目录会启动双芯服务。
 
-构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 31 个 Python 文件。构建输出按 [artifacts.sha256](../configs/artifacts.sha256) 核对 8 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
+构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 34 个 Python 文件。构建输出按 [artifacts.sha256](../configs/artifacts.sha256) 核对 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
 
 如需回归测试，可在构建后执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
 
@@ -151,12 +151,35 @@ du -sh "$MODEL_DIR"
 scripts/serve.sh "$MODEL_DIR"
 ```
 
+### 选择运行模式
+
+升级后重新运行准备步骤。默认使用 `p96`，如曾导出环境变量，先执行 `unset QWEN4_PREFILL`。三种模式都使用同步调度、GDN 尾块修复、多行 MoE 路由修复和草稿 Top-32 复排。仅按贪心生成验证，建议 `temperature=0`。每芯需为草稿投影额外预留约 728 MiB 的 INT8 和 FP16 权重空间，以及量化参数和临时空间。旧的模式名会被拒绝。
+
+| QWEN4_PREFILL | 用途 |
+|---|---|
+| `p96` | 默认。启用选组掩码复用、中间草稿块尾部查询、PLE、HC 与 WY 优化。 |
+| `p96-base` | 同修复的对照组，保留基本的分片选组、稀疏 QK/PV 和 WY 求解。可用同一份构建切换。 |
+| `p101` | 在 P96 上增加两个 W8A8 MoE 投影内核。需要下方的可选构建，原实验只覆盖到 64K。 |
+
+切换模式前停止已有服务，检查两芯空闲。对照组启动命令为 `QWEN4_PREFILL=p96-base scripts/serve.sh "$MODEL_DIR"`。复测后重启默认服务即可恢复。三种模式都没有在本次打包后重新上卡，详见[验证范围](performance.md)。
+
+#### 可选的 P101 构建
+
+默认路线可跳过本节。先阅读 [CANN 许可](../csrc/moe/prefill/LICENSE)。在本地准备 [ops-transformer 固定版本](https://atomgit.com/cann/ops-transformer/tree/026e530aebf4d77a41bf2eeb8d0dfff32d9ee6ce)，将下方路径换成源码根目录。准备命令只读挂载其中的 `gmm/quant_grouped_matmul_dequant/op_kernel`，校验八个头文件，在容器临时目录修改副本，编译并核对[两个额外内核](../configs/moe.sha256)。不会下载源码或修改已安装的 CANN。
+
+```bash
+CANN_OPS_TRANSFORMER="$HOME/src/ops-transformer" QWEN4_PREFILL=p101 scripts/prepare.sh "$MODEL_DIR"
+```
+
+核验通过且两芯空闲后，单独运行 `QWEN4_PREFILL=p101 scripts/serve.sh "$MODEL_DIR"`。该构建也支持 P96。重新执行默认准备步骤会切回仅含基础内核的构建，缺少可选内核时启动 P101 会报错。
+
 前台运行。第二个终端可用 `docker logs -f qwen4-310p` 查看加载和图捕获进度。宿主端口只发布到 127.0.0.1，接口默认无认证。脚本不提供生产级鉴权、资源监控或自动重启。限制容器内存 18 GiB，禁用容器交换，设置共享内存上限 16 GiB。加载时同时观察 `docker stats qwen4-310p`、`vmstat 1`、`npu-smi info`。出现持续换页、设备异常或宿主可用内存低于 2 GiB 时立即停止。
 
 | 固定参数 | 用途 |
 |---|---|
 | TP2、单序列、关闭前缀缓存 | 压缩状态池与连续逻辑页依赖这些条件 |
 | 262145 最大长度、240 块、4096 分块 | 262144 的输入输出总预算，额外 1 个内部调度槽保留给采样 |
+| 同步调度 | 避免 EOS 后多发起一轮草稿验证 |
 | FULL_DECODE_ONLY、捕获大小 2、MTP 1 | 主模型验证一对 token，草稿权重常驻 |
 | 语言模型模式、FP16、ascend 量化 | 本配置只面向文本和指定 W8A8 权重 |
 

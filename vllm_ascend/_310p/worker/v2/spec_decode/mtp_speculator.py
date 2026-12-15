@@ -97,6 +97,8 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.draft_vllm_config)
+        from vllm_ascend._310p.models.qwen4_exp.draft import install
+        install(draft_model, target_model)
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = spec_config.draft_model_config.hf_config if spec_config is not None else None
         self.share_mtp_topk_indices = (
@@ -164,6 +166,13 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with self._rope_position_flag_310p():
+            if (num_tokens == 4096 and attn_metadata is not None and mm_inputs is None
+                    and os.getenv("QWEN4_PREFILL", "p96") in ("p96", "p101") and cudagraph_runtime_mode == CUDAGraphMode.NONE
+                    and not torch.npu.is_current_stream_capturing()):
+                from vllm_ascend._310p.models.qwen4_exp.draft import tail_scope
+                with tail_scope(self):
+                    return super()._run_model(num_tokens, attn_metadata, slot_mappings,
+                                              num_tokens_across_dp, cudagraph_runtime_mode, mm_inputs)
             return super()._run_model(
                 num_tokens,
                 attn_metadata,

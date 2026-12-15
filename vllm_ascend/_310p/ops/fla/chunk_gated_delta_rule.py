@@ -404,11 +404,15 @@ def _p29_fast(
     k_beta = key * beta.unsqueeze(-1)
     attn = -(k_beta @ key.transpose(-1, -2) * lower_decay)
     attn = attn.masked_fill(mask_diag, 0)
-    for row_idx in range(1, chunk_size):
-        cols = ((row_idx+7)//8)*8
-        row = attn[..., row_idx, :cols].contiguous()
-        sub = attn[..., :row_idx, :cols].contiguous()
-        attn[..., row_idx, :cols] = row + (row[..., :row_idx].unsqueeze(-1) * sub).sum(-2)
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+    if prefill.wy_eligible(attn):
+        attn = prefill.solve_wy(attn)
+    else:
+        for row_idx in range(1, chunk_size):
+            cols = ((row_idx+7)//8)*8
+            row = attn[..., row_idx, :cols].contiguous()
+            sub = attn[..., :row_idx, :cols].contiguous()
+            attn[..., row_idx, :cols] = row + (row[..., :row_idx].unsqueeze(-1) * sub).sum(-2)
     attn = attn + torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
 
     value = attn @ (value * beta.unsqueeze(-1))
@@ -420,10 +424,53 @@ def _p29_fast(
     return q_kernel, k_kernel, w_kernel, u_kernel, g_kernel
 
 
+_wy_tables = {}
+
+
+def _target_wy(q, k, v, g, beta):
+    """P78 uses the same FP32 recurrence as P54. P84 fuses scores for full chunks."""
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+
+    n = k.shape[1]
+    if (q.shape != k.shape or v.shape != (1, n, 16, 128) or g.shape != beta.shape
+            or g.shape != (1, n, 16) or g.dtype != torch.float32
+            or any(t.dtype != torch.float16 for t in (q, k, v, beta))):
+        raise ValueError("Unexpected target WY inputs")
+    shape = (1, 16, n // 64, 64)
+    q0 = q.transpose(1, 2).contiguous()
+    k0 = k.transpose(1, 2).contiguous()
+    values = v.transpose(1, 2).contiguous().view(*shape, 128)
+    g0 = g.transpose(1, 2).contiguous().view(shape).cumsum(-1)
+    b = beta.transpose(1, 2).contiguous().view(shape)
+    if k.device not in _wy_tables:
+        eye = torch.eye(64, device=k.device, dtype=torch.float32)
+        tri = torch.tril(torch.ones_like(eye), diagonal=-1)
+        _wy_tables[k.device] = eye, tri, tri == 0
+    eye, tri, mask = _wy_tables[k.device]
+    if n in (3840, 4096):
+        scores, rhs = prefill.wy_score(k0, b, g0, tri)
+    else:
+        keys = torch.stack((k0, k0), dim=2).view(*shape, 128).float()
+        decay = (g0.unsqueeze(-1) - g0.unsqueeze(-2)).masked_fill_(mask, 0).exp_()
+        kb = keys * b.unsqueeze(-1).float()
+        scores = kb @ keys.transpose(-1, -2)
+        scores.mul_(decay).neg_().masked_fill_(mask, 0)
+        rhs = (kb * g0.exp().unsqueeze(-1)).half()
+    if not prefill.wy_eligible(scores):
+        raise ValueError("Target WY requires aligned FP32 scores")
+    left = (prefill.solve_wy(scores) + eye).half()
+    u = left @ (values * b.unsqueeze(-1))
+    w = left @ rhs
+    return q0, k0, w.view(1, 16, n, 128), u.view(1, 16, n, 128), g0.view(1, 16, n)
+
+
 def _compute_kernel_inputs_from_torch_wy(q,k,v,g,beta,chunk_size):
     if (chunk_size!=64 or k.shape[0]!=1 or not 1024<=k.shape[1]<=4096
         or k.shape[2:]!=(8,128) or v.shape[2:]!=(16,128)):
         return _p29_original(q,k,v,g,beta,chunk_size)
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+    if prefill.optimized() and k.shape[1] in (1024, 3840, 4096):
+        return _target_wy(q, k, v, g, beta)
     return _p29_fast(q,k,v,g,beta,chunk_size)
 
 

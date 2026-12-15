@@ -1,3 +1,4 @@
+# Modified for sequential FP16 tail updates in Qwen4 prefill on 310P.
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
@@ -301,7 +302,8 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             assert g_non_spec is not None and beta_non_spec is not None
             initial_state = ssm_state[prefill_state_indices].contiguous()
             initial_state.masked_fill_(~prefill_has_initial_state.view(-1, 1, 1, 1), 0)
-            prefill_out, last_recurrent_state = chunk_gated_delta_rule_310(
+            prefill_out, last_recurrent_state = _bounded_prefill(
+                chunk_gated_delta_rule_310, npu_recurrent_gated_delta_rule_310,
                 q=query_prefill,
                 k=key_prefill,
                 v=value_prefill,
@@ -352,3 +354,35 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                 )
             )
         maybe_save_kv_layer_to_connector("", [])
+
+
+def _bounded_prefill(chunk, step, **args):
+    """Finish incomplete WY blocks with the same FP16 checkpoints as Decode."""
+    n = args["v"].shape[1]
+    body = n // 64 * 64
+    state = args["initial_state"]
+    if (n == body or args["cu_seqlens"].numel() != 2 or state is None
+            or state.shape != (1, 16, 128, 128) or state.dtype != torch.float16
+            or not args["output_final_state"] or args["head_first"]
+            or not args["use_qk_l2norm_in_kernel"] or torch.npu.is_current_stream_capturing()):
+        return chunk(**args)
+    names = ("q", "k", "v", "g", "beta")
+    seq = [args[key] for key in names]
+    if any(x.shape[:2] != (1, n) for x in seq):
+        return chunk(**args)
+    out = []
+    if body:
+        part = dict(args, cu_seqlens=args["cu_seqlens"].new_tensor([0, body]))
+        for key, x in zip(names, seq):
+            part[key] = x[:, :body].contiguous()
+        y, state = chunk(**part)
+        out.append(y)
+    # Reuse one private slot for the tail, leaving the caller's state untouched.
+    scratch = args["initial_state"].new_zeros((3, 16, 128, 128))
+    scratch[1:2].copy_(state)
+    cu = torch.tensor([0, 1], device=state.device, dtype=torch.int32)
+    slots = torch.tensor([1], device=state.device, dtype=torch.int32)
+    for j in range(body, n):
+        out.append(step(*(x[:, j:j+1].contiguous() for x in seq), state=scratch,
+                        cu_seqlens=cu, ssm_state_indices=slots, use_qk_l2norm_in_kernel=True))
+    return torch.cat(out, dim=1), scratch[1:2]

@@ -3,6 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 sha256sum --strict --quiet -c configs/overlay.sha256
 source scripts/internal/pins.sh
+extra=()
+if [[ -n ${CANN_OPS_TRANSFORMER:-} ]]; then
+  headers=$(realpath -e -- "$CANN_OPS_TRANSFORMER/gmm/quant_grouped_matmul_dequant/op_kernel")
+  test -d "$headers"
+  extra=(-v "$headers:/gmm98:ro" -e BUILD_MOE=1)
+fi
 mkdir -p build
 out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")
 docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
@@ -12,5 +18,5 @@ docker run --rm --pull=never --network none --runtime runc --read-only --cap-dro
   -v "$PWD/scripts:/src/scripts:ro" -v "$PWD/csrc/hc:/hc:ro" \
   -v "$PWD/configs:/src/configs:ro" -v "$PWD/patches:/src/patches:ro" \
   -v "$PWD/csrc:/src/csrc:ro" -v "$PWD/vllm_ascend:/src/vllm_ascend:ro" \
-  --entrypoint bash "$image" -ec 'python3 -B /src/scripts/internal/build.py >&2; tar -C /out -cf - .' | tar -C "$out" -xf -
+  "${extra[@]}" --entrypoint bash "$image" -ec 'python3 -B /src/scripts/internal/build.py >&2; tar -C /out -cf - .' | tar -C "$out" -xf -
 ln -sfnT "${out##*/}" build/qwen4-current

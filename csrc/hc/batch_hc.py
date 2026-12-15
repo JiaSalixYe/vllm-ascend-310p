@@ -36,7 +36,11 @@ def gate(x,g):
         raise ValueError('invalid batch gate')
     n=x.shape[0]
     out=x.new_empty((n,2048))
-    launch('gate',n,x,g,out)
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+    if prefill.row_hc(n):
+        prefill.launch_row(x, g, None, 0, out, out)
+    else:
+        launch('gate',n,x,g,out)
     return out
 
 
@@ -48,8 +52,16 @@ def norm(x,b,g,w):
     scales=(2.0*torch.sigmoid(g.float()/4)).contiguous()
     y=torch.empty_like(x)
     q=x.new_empty((n,4,2048),dtype=torch.float32)
-    launch('square',n,x,b,scales,y,q)
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+    fast = prefill.row_hc(n)
+    if fast:
+        prefill.launch_row(x, b, scales, 1, y, q)
+    else:
+        launch('square',n,x,b,scales,y,q)
     inverse=(torch.rsqrt(q.mean(-1,keepdim=True)+1e-6)).contiguous()
     out=torch.empty_like(x)
-    launch('affine',n,y,w.view(-1),inverse,out)
+    if fast:
+        prefill.launch_row(y, w.view(-1), inverse, 2, out, q)
+    else:
+        launch('affine',n,y,w.view(-1),inverse,out)
     return y,out

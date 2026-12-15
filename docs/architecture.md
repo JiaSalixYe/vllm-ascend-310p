@@ -4,9 +4,11 @@
 
 运行入口位于 [scripts](../scripts/)。先用 `prepare.sh` 检查权重、构建及运行 CPU 测试，再用 `serve.sh` 启动，最后从宿主机执行 `python3 scripts/smoke.py`。需要测吞吐时运行 `benchmark.py`。这些入口使用固定镜像，只读挂载维护中的源码与本地构建产物。
 
+[精度回归框架](../tests/accuracy/README.md)提供离线自测、历史 P40 回归、长文本检索和跨请求状态检查。
+
 ## 上游版本和增量文件
 
-[versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 31 个 Python 适配文件、3 个修改过的 GDN 头文件、HC 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
+[versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 34 个 Python 适配文件、3 个修改过的 GDN 头文件、HC、Prefill 和可选的 MoE 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
 
 升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
 
@@ -19,6 +21,22 @@
 | 跟踪 QSA Prefill | [qsa_long.py](../vllm_ascend/_310p/models/qwen4_exp/qsa_long.py) 调用 [page_select.py](../vllm_ascend/_310p/models/qwen4_exp/page_select.py) 和 [prefill_slots.py](../vllm_ascend/_310p/models/qwen4_exp/prefill_slots.py)，布局不匹配时回退到 [qsa_fallback.py](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py) |
 | 跟踪 MTP 校验和缓存访问 | [verify.py](../vllm_ascend/_310p/models/qwen4_exp/verify.py)、[contiguous_kv.py](../vllm_ascend/_310p/models/qwen4_exp/contiguous_kv.py)、[replay_index.py](../vllm_ascend/_310p/models/qwen4_exp/replay_index.py) |
 | 查单序列约束、状态池和外部依赖 | [310P runner](../vllm_ascend/_310p/worker/v2/model_runner.py)、[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)、[vLLM 本体的 MTP 和 Prefill 补丁](../patches/qwen4-mtp.patch) |
+
+## P96 共用的精度修复
+
+- [GDN](../vllm_ascend/_310p/attention/gdn_310.py) 对匹配布局的单请求 Prefill 保留完整 64 行 WY 块。尾部 1 到 63 行用独立状态槽按 Decode 顺序逐行更新 FP16 状态，减少相同前缀重算与增量生成的舍入差异。图捕获期间保留原路径。同步调度避免结束后多出验证行。
+- [MoE 路由](../vllm_ascend/_310p/fused_moe/grouped_topk_router.py) 对 256 专家、Top-8 的多行分数按 256 行补齐。先做 FP32 softmax，再转回 FP16 选出专家，裁去补行后归一化。单行和双行继续独立调用原算子。[模型补丁](../patches/qwen4-mtp.patch)让未对齐的 1,024 至 4,095 行 TP2 大块直接执行 forward，避免编译绕过路由修复。
+- 短输入共享专家标量门控在至多 128 行、宽 2,048、FP16 无偏置时以 FP32 累加再回写 FP16。保留 Eager 的图缓存初始化检查。
+- [草稿投影](../vllm_ascend/_310p/models/qwen4_exp/draft.py)仅对 K=1 单行草稿从每芯 INT8 词表取 32 个候选，用原 FP16 权重复排。候选召回没有普遍保证，目标模型仍做完整投影。
+
+## Prefill 加速与对照
+
+[目标模型作用域](../vllm_ascend/_310p/models/qwen4_exp/prefill.py)按单次调用建立，正常返回或异常退出时恢复。服务启动时选定模式，无需运行期编辑源码。下面的约束解释了为何不同长度的收益不同。
+
+- **三种模式**　[QSA](../vllm_ascend/_310p/models/qwen4_exp/qsa_long.py) 对连续且对齐的目标块在 65,536 tokens 以内使用 [PV](../csrc/prefill/pv.cpp)。从 4,096 起，按 4,096 对齐的 3,840 或 4,096 行块在两芯间分摊选组，只交换组号。[双缓冲 QK/PV](../csrc/prefill/pipe.cpp)保留 2,064 列，额外 13 列在 FP32 softmax 前屏蔽。超过 65,536 后保留分摊选组，回到分页注意力。[WY](../csrc/prefill/wy.cpp)求解按当前块形状单独判断。
+- **P96 和 P101**　每次最多 128 行选组，在一个目标调用内复用可见性掩码。草稿仅对符合条件的 4,096 行中间块，在更新完整 KV 和索引缓存后计算最后 32 个查询。首块、末块和 Decode 保留原路径。
+- **P96 和 P101**　[PLE](../csrc/prefill/conv.cpp)卷积用于 1,024、3,840、4,096 行。[HC](../csrc/prefill/row.cpp)仅对每芯 1,920 或 2,048 行整块提交。[WY 融合分数](../csrc/prefill/score.cpp)用于 3,840 和 4,096 行，随后仍执行 FP32 递推。
+- **仅 P101**　[投影入口](../vllm_ascend/_310p/quantization/methods/w8a8_dynamic.py)只在目标作用域中对 30,720 或 32,768 行的 per-token W8A8 投影分派到[独立内核](../csrc/moe/prefill)。检查形状、类型、设备、对齐和格式。其他行数及编译路径继续使用镜像算子。原实验在运行时替换函数，本仓库在两个调用点显式分派。
 
 ## PR #25587 和后续优化
 

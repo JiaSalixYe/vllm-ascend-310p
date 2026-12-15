@@ -122,7 +122,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             layer.ngram_embedding.use_310p_graph_rows = active
         from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
-        if not capture and batch.num_reqs == 1 and self._graph_long_qsa is not None:
+        if self._decode_graph and not capture and batch.num_reqs == 1 and self._graph_long_qsa is not None:
             start = int(batch.num_computed_tokens_np[0])
             if start >= 262140:
                 print('P18_TAIL', start, batch.num_tokens, active, flush=True)

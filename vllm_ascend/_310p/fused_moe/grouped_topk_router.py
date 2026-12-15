@@ -47,10 +47,9 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
         # dtype only; the default FP16 gate path needs no dtype conversion.
         router_logits = router_logits.to(torch.float16)
 
-        if (not torch.compiler.is_compiling() and self.top_k==8 and router_logits.shape[1]==256
-                and 1024<=router_logits.shape[0]<=4096 and router_logits.shape[0]%256==0):
-            topk_weights,topk_ids=router_logits.float().softmax(-1).half().topk(8,dim=-1)
-            topk_ids=topk_ids.int()
+        if (not torch.compiler.is_compiling() and self.top_k == 8 and router_logits.shape[1] == 256
+                and 1024 <= router_logits.shape[0] <= 4096):
+            topk_weights, topk_ids = _p96_rounded(router_logits)
         elif router_logits.shape[0] > self.MAX_TOKENS_PER_GATING_CALL:
             topk_results = [
                 _qwen4_top8(router_logits_chunk, k=self.top_k)
@@ -67,18 +66,23 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
 
 
 def _qwen4_top8(logits, *, k):
-    # 310P3 Qwen4 TP2: the native kernel occasionally corrupts unaligned
-    # tail rows. Let it process full tiles, then discard the extra results
-    # before renormalization, routing or expert dispatch. Caller chunks at 1024.
-    n=logits.shape[0]
-    if (k!=8 or logits.ndim!=2 or logits.shape[1]!=256 or logits.dtype!=torch.float16
-            or n<=1 or n%32==0):
-        return torch_npu.npu_moe_gating_top_k_softmax(logits,k=k)
-    if n==2:
-        # The router only consumes probabilities and expert IDs. Never use
-        # the single-row source-row indices to dispatch the second token.
-        a,b=[torch_npu.npu_moe_gating_top_k_softmax(logits[i:i+1],k=8) for i in range(2)]
-        return torch.cat((a[0],b[0])),torch.cat((a[1],b[1])),None
-    full=torch.cat((logits,logits.new_zeros((-n%32,256))),dim=0)
-    p,ids,unused=torch_npu.npu_moe_gating_top_k_softmax(full,k=k)
-    return p[:n],ids[:n],unused[:n]
+    # Multi-row prefill showed occasional routing differences on 310P3.
+    n = logits.shape[0]
+    if k != 8 or logits.ndim != 2 or logits.shape[1] != 256 or logits.dtype != torch.float16 or n <= 1:
+        return torch_npu.npu_moe_gating_top_k_softmax(logits, k=k)
+    if n == 2:
+        # Keep the two decode rows independent. Only weights and IDs are consumed.
+        a, b = [torch_npu.npu_moe_gating_top_k_softmax(logits[i:i+1], k=8) for i in range(2)]
+        return torch.cat((a[0], b[0])), torch.cat((a[1], b[1])), None
+    weights, ids = _p96_rounded(logits)
+    return weights, ids, None
+
+
+def _p96_rounded(logits):
+    # Pad only independent expert-score rows, never expert inputs or group lists.
+    n = logits.shape[0]
+    pad = -n % 256
+    if pad:
+        logits = torch.cat((logits, logits.new_zeros((pad, 256))), dim=0)
+    weights, ids = logits.float().softmax(-1).half().topk(8, dim=-1)
+    return weights[:n], ids[:n].int()

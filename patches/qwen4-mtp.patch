@@ -112,7 +112,7 @@
 -        return hidden_states
 +        return publish(self.language_model.model._mtp_hidden_buffer,hidden_states)
 
-@@ -1121 +1197,25 @@
+@@ -1121 +1197,32 @@
  ]
 +
 +
@@ -136,5 +136,12 @@
 +        from vllm.distributed import get_tensor_model_parallel_world_size
 +        if (get_tensor_model_parallel_world_size()==2 and not model.use_hc_sequence_parallel
 +                and not model.aux_hidden_state_layers and kwargs.get('deepstack_input_embeds') is None):
-+            return model.p34_forward(input_ids,positions,*args,**kwargs)
++            from vllm_ascend._310p.models.qwen4_exp.prefill import target_scope
++            with target_scope():
++                return model.p34_forward(input_ids,positions,*args,**kwargs)
++    if 1024 <= n < 4096 and n % 256 and not torch.compiler.is_compiling():
++        from vllm.distributed import get_tensor_model_parallel_world_size
++        if (get_tensor_model_parallel_world_size() == 2 and not model.use_hc_sequence_parallel
++                and not model.aux_hidden_state_layers and kwargs.get('deepstack_input_embeds') is None):
++            return model.forward(input_ids, positions, *args, **kwargs)
 +    return model(input_ids,positions,*args,**kwargs)
