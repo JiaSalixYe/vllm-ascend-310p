@@ -29,7 +29,9 @@ Preparation uses no NPU. Only after `Preparation passed`, with both chips idle a
 
 From the repository root in a second terminal, run `python3 scripts/smoke.py` and expect `OK: qwen4 answered 42`. The service listens on `http://127.0.0.1:8000`. Try the [API examples](docs/deployment.md#验证接口与停止) or run `python3 scripts/benchmark.py` for a single-request measurement.
 
-**Validation**　One short chat request passed on the original two-chip build. Shutdown logged cleanup errors. Long-context results come from earlier development runs. The reorganized version has only been checked offline.
+Run preparation again after upgrading. **P96** is the default and includes GDN tail and MoE routing fixes. See [run modes](docs/deployment.md#选择运行模式) for the control and the optional P101 kernels. P101 requires additional CANN sources and has only been tested up to 64K in development.
+
+**Validation**　All 34 numerical comparisons matched in the P96 development run. Strict answer scores were 4/14 with natural stopping and 14/14 with explicit numeric formatting. Shutdown errors remain unresolved. This packaged revision has only undergone [offline checks](docs/performance.md).
 
 ### Acknowledgements
 
