@@ -20,13 +20,6 @@ _MIN_SHARED_ROWS = 256
 _MAX_SHARED_ROWS = 4096
 
 
-def _scores(q, keys, visible, width, columns):
-    scaled = q.flatten(0, 1) * (1 / math.sqrt(q.shape[-1]))
-    scores = (scaled @ keys[:width].T).view(q.shape[0], q.shape[1], width)
-    scores = scores.relu_().sum(1, dtype=torch.float32)
-    return scores.masked_fill_(columns[None, :width] >= visible[:, None], -math.inf)
-
-
 def _expand(best, visible, positions, lanes):
     ratio = lanes.numel()
     complete = (best[..., None] * ratio + lanes).flatten(1)
@@ -37,7 +30,7 @@ def _expand(best, visible, positions, lanes):
 
 
 def _local_groups(q, keys, visible, logical, columns, ratio, budget):
-    """Local fallback keeps the original FP32 conversion and exact TopK widths."""
+    """Batch the score matmul but preserve FP32 conversion and exact TopK widths."""
     width = (logical[-1] + 1) // ratio
     scaled = q.flatten(0, 1) * (1 / math.sqrt(q.shape[-1]))
     scores = (scaled @ keys[:width].T).float().view(len(logical), q.shape[1], width).relu_().sum(1)
@@ -87,12 +80,7 @@ def _share(q, keys, visible, logical, columns, group):
     step = _BATCH_ROWS if batched else _SCORE_ROWS
     for i in range(first, stop, step):
         j = min(i + step, stop)
-        if batched:
-            width = (logical[j - 1] + 1) // 4
-            scores = _scores(q[i:j], keys, visible[i:j], width, columns)
-            best = scores.topk(512, dim=1, sorted=False).indices
-        else:
-            best = _local_groups(q[i:j], keys, visible[i:j], logical[i:j], columns, 4, 2048)
+        best = _local_groups(q[i:j], keys, visible[i:j], logical[i:j], columns, 4, 2048)
         parts.append(best.int())
     local = torch.cat(parts)
     shared = local.new_empty((n, 512))
@@ -100,13 +88,17 @@ def _share(q, keys, visible, logical, columns, group):
     return shared
 
 
+def _tp_group(index_query, budget, rows):
+    if (_SHARE and index_query.device.type == "npu" and index_query.dtype == torch.float16
+            and budget == 2048 and rows >= _MIN_SHARED_ROWS):
+        from vllm.distributed import get_tp_group
+        return get_tp_group().device_group
+    return None
+
+
 def _tiles(index_query, keys, positions, logical, columns, lanes, budget, first, stop):
     """All ranks use the same request boundaries, including in mixed batches."""
-    group = None
-    if (_SHARE and index_query.device.type == "npu" and index_query.dtype == torch.float16
-            and budget == 2048 and stop - first >= _MIN_SHARED_ROWS):
-        from vllm.distributed import get_tp_group
-        group = get_tp_group().device_group
+    group = _tp_group(index_query, budget, stop - first)
 
     for base in range(first, stop, _MAX_SHARED_ROWS):
         limit = min(base + _MAX_SHARED_ROWS, stop)

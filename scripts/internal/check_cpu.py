@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the actual 310P eager code with synthetic projected keys on CPU."""
+from __future__ import annotations
+
 import os
 os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 import sys
@@ -103,6 +105,61 @@ class PrecisionTest(unittest.TestCase):
                     torch.testing.assert_close(y, args["v"], atol=0, rtol=0)
                     torch.testing.assert_close(state, before + n, atol=0, rtol=0)
                     self.assertTrue(torch.equal(args["initial_state"], before))
+
+    def test_generic_state_pages(self):
+        """Physical block IDs can exceed the live sequence count by a wide margin."""
+        from math import prod
+
+        class State:
+            pass
+
+        scope = helpers("worker/v2/model_runner.py", "_allocate_kv_cache_tensors")
+        scope.update(OPTIMIZED=False, AttentionSpec=type("Attention", (), {}), MambaSpec=State,
+                     get_group_layer_layouts=lambda group: group.layouts,
+                     get_kv_cache_tensor_layers=lambda tensor: tensor,
+                     get_dtype_size=lambda dtype: dtype.itemsize)
+        for tp in (2, 4, 8, 16):
+            for speculative in (0, 1):
+                with self.subTest(tp=tp, speculative=speculative):
+                    state = State()
+                    state.shapes = ((3 + speculative, 8192 // tp), (32 // tp, 128, 128))
+                    state.dtypes = (torch.float16, torch.float16)
+                    state.page_size_bytes = sum(prod(shape) * 2 for shape in state.shapes)
+                    group = NS(layer_names=["gdn"], layouts={"gdn": state})
+                    config = NS(num_blocks=72, kv_cache_groups=[group], kv_cache_tensors=[["gdn"]])
+                    runner = NS(device="cpu", cache_config=NS(), attn_groups=[], max_num_reqs=4,
+                                vllm_config=NS(parallel_config=NS(tensor_parallel_size=tp)))
+                    conv, ssm = scope["_allocate_kv_cache_tensors"](runner, config, {})["gdn"]
+                    for value, tensor in enumerate((conv, ssm), 1):
+                        self.assertEqual(tensor.shape, (72, *state.shapes[value - 1]))
+                        tensor[71].fill_(value)
+                        tensor[32].fill_(-value)
+                    for value, tensor in enumerate((conv, ssm), 1):
+                        self.assertTrue(torch.all(tensor[71] == value))
+                        self.assertTrue(torch.all(tensor[32] == -value))
+                        self.assertFalse(tensor[:32].any())
+
+    def test_gdn_sharded_wy(self):
+        """Compare full chunks in the actual pre-kernel layout, including TP8 K2/V4."""
+        scope = helpers("ops/fla/chunk_gated_delta_rule.py", "_expand_qk_to_v_heads",
+                        "_p29_original", "_compute_kernel_inputs_from_torch_wy")
+        gen = torch.Generator().manual_seed(310)
+        q, k = (torch.randn(2, 1, 64, 16, 128, generator=gen) * 0.05).half()
+        v = torch.randn(1, 64, 32, 128, generator=gen).half()
+        g = -torch.rand(1, 64, 32, generator=gen)
+        beta = torch.rand(1, 64, 32, generator=gen).half()
+        inputs = q, k, v, g, beta
+        reference = scope["_p29_original"](*inputs, 64)
+        for tp in (4, 8, 16):
+            with self.subTest(tp=tp):
+                for rank in range(tp):
+                    # Repeat a 64-token chunk to hit the 1024-token dispatch boundary.
+                    part = [x.chunk(tp, 2)[rank].repeat(1, 16, *([1] * (x.ndim - 2))) for x in inputs]
+                    actual = scope["_compute_kernel_inputs_from_torch_wy"](*part, 64)
+                    for result, expected in zip(actual, reference, strict=True):
+                        want = expected.chunk(tp, 1)[rank]
+                        chunks = result.unflatten(2, (16, 64))
+                        torch.testing.assert_close(chunks, want.unsqueeze(2).expand_as(chunks), atol=0, rtol=0)
 
     def test_gdn_sharded_tail(self):
         """Compare concatenated shard states/outputs to one 32-head CPU recurrence."""
