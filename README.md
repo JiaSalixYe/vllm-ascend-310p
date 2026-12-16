@@ -40,9 +40,11 @@ Repeat preparation after upgrading. The generic path defaults to 9,216 tokens pe
 
 ### Measurements and limitations
 
-[45739bf89](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/45739bf892c5b35430fd98adebcd1b6a65257b9f) on the default image passed two separate tests on one Atlas 300I Duo using [generic TP2](docs/deployment.md#generic-tp2-test). Four simultaneous short requests matched their serial outputs token for token. A single 256K retrieval request returned all three codes in 49 min 56 s.
+On one Atlas 300I Duo with the default image and [generic TP2](docs/deployment.md#generic-tp2-test), [e5d2686b8](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/e5d2686b88549ae41466dab495e03ad9831f670a) took **115.48 s** to return the first token for 64K Chinese retrieval (65,280 input, 21 output). Estimated prefill reached **565.29 tokens/s**, up 6.01% over the first optimization with the same settings. A separate continuation (7,936 input, 256 output) decoded at **29.40 tokens/s**. Four simultaneous short requests matched serial outputs token for token.
 
-[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) on the default image, dedicated TP2, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the previous public revision. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
+[Compare both rounds](docs/performance.md#generic-results) under matched settings. The first revision [dad7b336e](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/dad7b336e952c5e6c05c9da82c341f4b0d3c79f2) retrieved all three codes at 256K in 10 min 29 s. Testing of the current revision went up to 64K.
+
+[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) on the default image, dedicated TP2, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the baseline used in that test. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
 
 Use the chat template for questions. An 8K raw completion repeated its answer. Shutdown can still log `EngineDeadError`. Check that the devices have been released.
 

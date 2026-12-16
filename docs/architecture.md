@@ -12,7 +12,7 @@
 
 - 使用 [release 镜像](deployment.md#release)时，[release.py](../scripts/internal/release.py) 校验外部固定版本的 Python 和 YAML 文件，再合并镜像自带的扩展、算子与构建信息。启动时先只读挂载这个包，再覆盖适配文件和 GDN 内核。
 - [执行路径](../vllm_ascend/_310p/models/qwen4_exp/execution.py)统一决定是否使用 TP2 的专用 HC、紧凑状态页、QSA 和草稿输出层。默认 TP2 的图、MTP K=1 和 P96/P101 参数保持原样。[自定义调度](deployment.md#scheduling)自动使用通用路径。
-- [通用多芯路径](deployment.md#multi-chip)使用普通状态页、Torch HC、原生草稿词表投影和[通用分页 QSA](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py)。[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)按实际页表更新图输入，保留缓存地址并屏蔽未来位置。K=1 时按因果顺序逐行写入和计算，草稿被拒绝后在下次验证覆盖相同位置。
+- [通用多芯路径](deployment.md#multi-chip)使用普通状态页、Torch HC、原生草稿词表投影和[通用分页 QSA](../vllm_ascend/_310p/models/qwen4_exp/qsa_generic.py)。[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)按实际页表更新图输入，保留缓存地址并屏蔽未来位置。K=1 时按因果顺序逐行写入和计算，草稿被拒绝后在下次验证覆盖相同位置。
 - [调度器](../vllm_ascend/_310p/worker/v2/model_runner.py)只对单请求解码使用通用图回放，多请求批次切换到 eager。QSA 根据每个请求的物理页表分别读写，GDN 也按请求边界分别计算尾块，避免把两条请求拼成一个完整块。
 
 升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
@@ -34,7 +34,19 @@
 - 短输入共享专家标量门控在至多 128 行、宽 2,048、FP16 无偏置时以 FP32 累加再回写 FP16。保留 Eager 的图缓存初始化检查。
 - [草稿投影](../vllm_ascend/_310p/models/qwen4_exp/draft.py)仅对 K=1 单行草稿从每芯 INT8 词表取 32 个候选，用原 FP16 权重复排。候选召回没有普遍保证，目标模型仍做完整投影。
 
-## Prefill 加速与对照
+## 通用分页 Prefill
+
+[通用路径](../vllm_ascend/_310p/models/qwen4_exp/qsa_generic.py)沿用[参考实现](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py)的缓存写入和稠密注意力。稀疏部分按每个请求实际分配的页表和 K/V 步长计算地址，每层每个调度块只收集一次压缩索引。地址和索引仅在当前请求的这次调用中有效。不同请求的物理页可以交错排列。
+
+默认 `QWEN4_QSA=auto`。Qwen4 的索引投影在各芯复制。单个请求有至少 256 行稀疏查询且每芯能分到完整的 32 行时，按实际 TP 组大小均分连续查询。各芯用自己的页表读取历史，计算负责的 Top512，通过一次 AllGather 交换 int32 逻辑组号。每轮交换最多覆盖 4,096 行，不能均分的尾部在各芯本地完成。物理地址、K/V 和注意力输出不参与这次交换。
+
+分摊打分时，历史不超过 16,384 个压缩组就每次最多处理 128 行，更长时每次最多处理 32 行。两种情况都按每行的绝对位置屏蔽未来列，并按参考实现每 8 行的实际列数选 Top512。即使未来列的分数已被屏蔽，多出的列也可能改变同分项的选择。各芯直接比较位置生成掩码，每次只取 4 行 K/V 以限制临时显存。这些分块仅控制内部计算。
+
+设置 `QWEN4_QSA=local` 可让每芯独立选组，沿用第一轮的 32 行打分、8 行选组。该设置仅影响通用路径，不能切换部署路径。
+
+不足 8 行、逻辑位置不连续或不支持的 K/V 布局继续走参考实现。单请求解码图和 TP2 专用入口均不调用这段优化。
+
+## TP2 专用 Prefill 加速与对照
 
 [目标模型作用域](../vllm_ascend/_310p/models/qwen4_exp/prefill.py)按单次调用建立，正常返回或异常退出时恢复。服务启动时选定模式，无需运行期编辑源码。下面的约束解释了为何不同长度的收益不同。
 
@@ -64,4 +76,4 @@
 
 Python 路径省略 `vllm_ascend/`。按 Git Myers 行差异、关闭缩进启发式、保留空行和注释统计。在 20 个实现路径中，初始适配相对实测上游引入 1,429 行，P40 在原路径保留其中 1,351 行（94.5%）。移动、重复行和改写都影响匹配。把回退副本另存的 215 行剔除后，42 个路径合计增加 1,213 行、删除 119 行。新增行可能包含搬移、复用和生成代码，不能作为原创行数、版权份额或性能贡献比例。
 
-本次整理将 p26_stage、p39_linear 和 qsa_p4_reference 分别改名为 replay_index、contiguous_kv 和 qsa_fallback。去除了生成阶段的自复制代码以及已被导入覆盖的旧选组函数。回退实现保留原始版权和内容。
+本次整理将 p26_stage、p39_linear 和 qsa_p4_reference 分别改名为 replay_index、contiguous_kv 和 qsa_fallback。去除了生成阶段的自复制代码以及已被导入覆盖的旧选组函数。回退实现保留原始版权。当前版本增加了可选的通用 Prefill 入口。

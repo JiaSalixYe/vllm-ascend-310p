@@ -40,9 +40,11 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ### 实测与限制
 
-[45739bf89](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/45739bf892c5b35430fd98adebcd1b6a65257b9f) 在一张 Atlas 300I Duo 上使用默认镜像，强制走[通用 TP2](docs/deployment.md#generic-tp2-test)。四条短请求并发运行，输出与串行逐 token 一致。另一次 256K 长文检索找对了三个校验码，耗时 49 分 56 秒。
+在一张 Atlas 300I Duo 上用默认镜像强制走[通用 TP2](docs/deployment.md#generic-tp2-test)，[e5d2686b8](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/e5d2686b88549ae41466dab495e03ad9831f670a) 的 64K 中文检索（65,280 输入、21 输出）首包为 **115.48 秒**，折算 Prefill **565.29 tokens/s**，比第一轮同配置高 6.01%。另测 7,936 输入、256 输出的续写，Decode 为 **29.40 tokens/s**。四条短请求同时运行时，输出与串行逐 token 一致。
 
-[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) 在默认镜像上使用专用 TP2，输入 16,128、输出 128 tokens，三次中位数为首包 11.924 秒、折算 Prefill 1,352.56 tokens/s、Decode 33.974 tokens/s。相对上一公开版，吞吐分别下降 0.25% 和 0.18%。两档负载共 1,920 个输出 Token ID 逐一相同。[查看受测版本、完整对照和精度记录](docs/performance.md)。
+[两轮优化对照](docs/performance.md#generic-results)分别列出了相同配置下的结果。第一轮 [dad7b336e](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/dad7b336e952c5e6c05c9da82c341f4b0d3c79f2) 的 256K 检索耗时 10 分 29 秒，找对了三处数字。当前版测到 64K。
+
+[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) 在默认镜像上使用专用 TP2，输入 16,128、输出 128 tokens，三次中位数为首包 11.924 秒、折算 Prefill 1,352.56 tokens/s、Decode 33.974 tokens/s。相对当时的基线版本，吞吐分别下降 0.25% 和 0.18%。两档负载共 1,920 个输出 Token ID 逐一相同。[查看受测版本、完整对照和精度记录](docs/performance.md)。
 
 建议问答使用聊天模板。8K 裸文本续写曾重复答案。主动停服时仍可能出现 `EngineDeadError`，请核对设备是否释放。
 

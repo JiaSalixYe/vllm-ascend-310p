@@ -230,7 +230,7 @@ scripts/serve.sh "$MODEL_DIR"
 | 模式 | QWEN4_TP | 执行方式 | 验证范围 |
 |---|---|---|---|
 | 双芯优化 | 2 | 图回放、MTP K=1、紧凑状态页 | 默认镜像已完成双芯性能对照 |
-| 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页，长度、分块和并发[可配置](#scheduling) | 默认镜像强制通用 TP2 已分别跑通 256K 和四并发。四芯及以上仅做离线预检 |
+| 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页，长度、分块和并发[可配置](#scheduling) | 默认镜像强制通用 TP2，当前版分别测过 64K 和四条短请求并发，第一轮测过 256K。四芯及以上仅做离线检查 |
 
 默认 `QWEN4_PATH=auto`。TP2 不改调度参数时使用专用优化。TP 大于 2 或显式设置下方任一调度参数时，自动走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径使用原生草稿输出层，草稿模型保持 eager，只有目标模型在解码时回放图。
 
@@ -245,6 +245,8 @@ scripts/serve.sh "$MODEL_DIR"
 | `QWEN4_MAX_NUM_BATCHED_TOKENS` | 256 | 每轮调度的总 token 预算，影响 Prefill 分块。至少覆盖并发序列数 |
 | `QWEN4_MAX_NUM_SEQS` | 1 | 每轮最多调度的序列数，实际并发还取决于剩余显存和各请求长度 |
 | `QWEN4_NUM_GPU_BLOCKS` | 原配置 64，自定义时 `auto` | 默认保留原有缓存布局。改动上述任一项后由 vLLM 按显存估算缓存，也可以指定正整数块数 |
+
+通用路径默认使用 `QWEN4_QSA=auto`，在长输入中按 TP 组分摊 [QSA 选组](architecture.md#通用分页-prefill)。需要对照精度或排查通信开销时，在启动前执行 `export QWEN4_QSA=local`，重启后各芯独立选组。执行 `unset QWEN4_QSA` 并重启可恢复默认行为。该开关不改变调度参数或 TP2 专用路径，双芯上做通用对照时还需指定 `QWEN4_PATH=generic`。
 
 例如在四芯上设置 32K 上下文、每轮 1,024 tokens、最多四条序列。在同一终端执行，已有镜像和权重时先按上文完成准备。
 
@@ -269,22 +271,34 @@ QWEN4_TP=8 QWEN4_MAX_MODEL_LEN=262144 QWEN4_MAX_NUM_BATCHED_TOKENS=4096 \
 <a id="generic-tp2-test"></a>
 #### 双芯通用路径实测配置
 
-以下参数对应[256K 检索及四并发实测](performance.md)。在默认镜像下完成准备后，在同一终端运行。240 块为本次双芯实测值，换机器建议先用 `auto` 查看可用容量。这里的最大长度包含额外 1 个调度位置。
+以下为[两轮性能对照](performance.md#generic-results)所用的两组配置。先用默认镜像完成准备。在同一终端设置公共参数，然后按需要选择一组。缓存块数是本机实测值，换机器时建议先用 `QWEN4_NUM_GPU_BLOCKS=auto` 评估容量。
 
 ```bash
 unset QWEN4_PREFILL QWEN4_DEVICES
 export QWEN4_IMAGE=main QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp
-export QWEN4_MAX_MODEL_LEN=262145 QWEN4_MAX_NUM_BATCHED_TOKENS=1024
-export QWEN4_MAX_NUM_SEQS=4 QWEN4_NUM_GPU_BLOCKS=240 QWEN4_HOST_MEMORY_GIB=16
+export QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_SEQS=4 QWEN4_HOST_MEMORY_GIB=16
+```
+
+**当前版 64K**　默认分摊选组。需要对照时改用 `QWEN4_QSA=local`，其他参数保持不变。
+
+```bash
+export QWEN4_MAX_MODEL_LEN=65536 QWEN4_NUM_GPU_BLOCKS=72 QWEN4_QSA=auto
 ./scripts/serve.sh "$MODEL_DIR" --check
 ```
 
-检查通过且两芯空闲后用 `./scripts/serve.sh "$MODEL_DIR"` 启动。另开终端按[精度测试说明](../tests/accuracy/README.md#分别验证并发与长上下文)分别执行 `concurrent` 和 `long256`。通用路径的 256K 请求本次耗时约 50 分钟。
+**第一轮 256K**　[第一轮](performance.md#generic-256k)使用 240 个缓存块，最大长度含 1 个额外调度位置。当前版使用 `local` 可切换到第一轮的独立选组方式，尚未在当前版重测 256K。
+
+```bash
+export QWEN4_MAX_MODEL_LEN=262145 QWEN4_NUM_GPU_BLOCKS=240 QWEN4_QSA=local
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+所选配置检查通过且两芯空闲后，用 `./scripts/serve.sh "$MODEL_DIR"` 启动。另开终端按[精度测试说明](../tests/accuracy/README.md#分别验证并发与长上下文)执行 `concurrent`。仅在选择 256K 配置后运行 `long256`。这两项分别测试四条短请求和一条长请求。切换配置前先停止旧服务，确认设备已释放。
 
 重置为双芯专用默认值时，先停止服务，在原终端执行以下命令。保留所选镜像。
 
 ```bash
-unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES
+unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES QWEN4_QSA
 unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_NUM_GPU_BLOCKS QWEN4_HOST_MEMORY_GIB
 ```
 
@@ -322,6 +336,16 @@ unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH
 QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR" --check
 ```
 
+如果已有本地镜像，还可用 [CPU 多进程测试](../scripts/internal/check_tp.py)先检查通信顺序和分片逻辑。无需权重或 NPU，单次启动一个断网容器，最多使用 2 核和 2 GiB 内存。
+
+```bash
+scripts/check_cpu.sh --tp 8
+# 已有 release 镜像时也可运行
+QWEN4_IMAGE=release scripts/check_cpu.sh --tp 8
+```
+
+`--tp` 可选 2、4、8。两套 x86-64 镜像均通过这三组测试。测试用 Gloo 实际交换组号，对比同分和非同分输入、64K 末尾的 256 行、混合请求的注意力输出和缓存写入，再合并各进程查到的 PLE 嵌入。输入为合成张量，未加载整模。TP16 仅做分片和单进程模拟检查。
+
 确认同一台主机有足够的空闲芯片、主机内存和可用的跨芯 HCCL 通信后再启动。默认设备编号从 0 连续递增到 TP 减一。可用 `QWEN4_DEVICES` 指定顺序，数量必须等于 TP，不能重复。
 
 ```bash
@@ -329,6 +353,8 @@ QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR" --check
 QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR"
 QWEN4_TP=4 QWEN4_DEVICES=2,3,0,1 scripts/serve.sh "$MODEL_DIR"
 ```
+
+首次上机建议先用默认短上下文确认服务能启动，再按上文测试长输入和并发。如果启动卡在通信初始化，先确认容器能看到全部芯片，并在目标机检查同一组设备的 HCCL AllReduce 和 AllGather。如果只有长输入卡住，保持其他参数不变，用 `QWEN4_QSA=local` 重启对照。它只关闭稀疏选组的额外 AllGather，模型本身仍需跨芯通信。排查图捕获或 MTP 时，可依次尝试 `QWEN4_MODE=eager`、`eager-mtp`、`graph-mtp`，每次先停旧服务并确认芯片已释放。
 
 更多工作进程可能超出默认 18 GiB 容器内存上限。仅在通用路径下，可按主机预算用 `QWEN4_HOST_MEMORY_GIB` 指定正整数 GiB 上限，仍禁用容器交换。没有实测的多芯容量建议。失败时先停止容器，确认设备释放，清除上述变量后再用默认双芯命令恢复。脚本不会在启动失败时自动占用其他芯片。
 
