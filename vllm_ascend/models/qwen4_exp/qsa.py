@@ -1,4 +1,4 @@
-# Modified for Qwen4 TP2 on Ascend 310P (community fork).
+# Modified for Qwen4 on Ascend 310P (community fork).
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1191,17 +1191,28 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             self._dense_qsa_budget = vllm_config.model_config.hf_text_config.indexer_budget
             speculative = vllm_config.speculative_config
             self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
+            tp = vllm_config.parallel_config.tensor_parallel_size
+            from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+            self._use_reference_qsa = not OPTIMIZED
+            if self._use_reference_qsa and (
+                vllm_config.model_config.max_model_len > 9216
+                or vllm_config.scheduler_config.max_num_batched_tokens > 256
+                or vllm_config.scheduler_config.max_num_seqs != 1
+                or vllm_config.parallel_config.data_parallel_size != 1
+                or vllm_config.parallel_config.pipeline_parallel_size != 1
+            ):
+                raise ValueError("310P generic requires one sequence, DP1, PP1, at most 9216 tokens and chunks up to 256")
             if self._long_qsa_310 and (
                 vllm_config.model_config.max_model_len > 262145
                 or vllm_config.model_config.dtype != torch.float16
                 or (speculative is not None and (speculative.method != "mtp" or speculative.num_speculative_tokens != 1))
                 or vllm_config.scheduler_config.max_num_seqs != 1
-                or vllm_config.parallel_config.tensor_parallel_size != 2
+                or tp < 2
                 or vllm_config.parallel_config.data_parallel_size != 1
                 or vllm_config.parallel_config.pipeline_parallel_size != 1
             ):
                 raise ValueError(
-                    "310P long QSA supports up to 262144 tokens with FP16, TP2, one sequence, and at most one MTP draft."
+                    "310P long QSA requires FP16, TP >= 2, one sequence, DP1 and PP1."
                 )
             from vllm.config.compilation import CUDAGraphMode
 
@@ -1226,7 +1237,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 or vllm_config.kv_transfer_config is not None
             ):
                 raise ValueError(
-                    "310P Qwen4 requires local KV without prefix cache. Long QSA requires MTP disabled. "
+                    "310P Qwen4 requires local KV without prefix cache. "
                     "Use FULL_DECODE_ONLY with up to four requests without MTP, "
                     "or up to two requests with one MTP draft."
                 )
@@ -1514,7 +1525,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise RuntimeError("QSA preparation did not produce Q/K/V tensors")
             long_inputs = getattr(main_metadata, "qsa_310_long_graph_inputs", None)
             if long_inputs is not None:
-                from vllm_ascend._310p.models.qwen4_exp.qsa_long import graph_sparse_paged_qsa
+                if self._use_reference_qsa:
+                    from vllm_ascend._310p.models.qwen4_exp.qsa_fallback import graph_sparse_paged_qsa
+                else:
+                    from vllm_ascend._310p.models.qwen4_exp.qsa_long import graph_sparse_paged_qsa
 
                 graph_sparse_paged_qsa(
                     self.indexer,
@@ -1535,7 +1549,10 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 graph_paged_qsa(query, key, value, self.kv_cache, output, graph_inputs, self.impl.scale)
                 return
             if self._long_qsa_310:
-                from vllm_ascend._310p.models.qwen4_exp.qsa_long import sparse_paged_qsa
+                if self._use_reference_qsa:
+                    from vllm_ascend._310p.models.qwen4_exp.qsa_fallback import sparse_paged_qsa
+                else:
+                    from vllm_ascend._310p.models.qwen4_exp.qsa_long import sparse_paged_qsa
 
                 compressed_metadata = metadata[self.indexer.compressed_key_cache.prefix]
                 sparse_paged_qsa(

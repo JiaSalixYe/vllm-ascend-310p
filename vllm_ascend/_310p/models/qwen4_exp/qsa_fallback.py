@@ -165,10 +165,35 @@ def sparse_paged_qsa(
             output[start:end].copy_(result.reshape_as(output[start:end]))
 
 
+def refresh_rows(dest, columns, table, page_size, last):
+    """Refresh a captured gather buffer without touching unallocated future pages."""
+    live = torch.minimum(columns, last)
+    pages = table.index_select(0, live // page_size).long()
+    dest.copy_(pages * page_size + live % page_size)
+
+
 def graph_sparse_paged_qsa(indexer, hidden, positions, query, key, value, cache, output, inputs, scale, budget):
-    """Single-query decode with fixed cache gathers and a device-side sparse mask."""
+    """Replay one decode row or a K=1 pair on arbitrary physical pages."""
     pos, raw_page, main_slot, kv_rows, group_rows = inputs
+    width = query.shape[0]
+    if not all(t.is_contiguous() for t in cache):
+        raise ValueError("Graph replay requires separate contiguous K and V pages")
+    if width not in (1, 2) or pos.numel() != width or main_slot.numel() != width:
+        raise ValueError("Expected one unpadded decode or verify pair")
+    if indexer.compress_ratio != 4 or _page_major_index_cache(indexer.raw_key_cache.key_cache).shape[1] < 4:
+        raise ValueError("QSA replay requires groups of four and at least four raw slots")
     index_query, token_key = indexer.project_qk(hidden, positions)
+    # Write and score in causal order. After rejection the next call rewrites the
+    # same position (including a possible group close) before it can be selected.
+    for i in range(width):
+        row = slice(i, i + 1)
+        _graph_row(indexer, index_query[row], token_key[row], positions[..., row],
+                   query[row], key[row], value[row], cache, output[row], pos[row],
+                   raw_page, main_slot[row], kv_rows, group_rows, scale, budget)
+
+
+def _graph_row(indexer, index_query, token_key, positions, query, key, value, cache, output,
+               pos, raw_page, main_slot, kv_rows, group_rows, scale, budget):
     ratio = indexer.compress_ratio
     raw = _page_major_index_cache(indexer.raw_key_cache.key_cache)
     groups = _page_major_index_cache(indexer.compressed_key_cache.kv_cache)

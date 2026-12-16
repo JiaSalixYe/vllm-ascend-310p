@@ -1,5 +1,4 @@
 """128-row eager prefill kernels. The graph path still uses two-row P20."""
-import os
 import torch,torch_npu
 import runtime_hc as hc
 
@@ -10,9 +9,9 @@ NAMES=('gate','square','affine')
 def init():
     if 'hc_batch_gate' in hc.handles:
         return
-    for suffix,digest in zip(NAMES,os.environ['P29_PROOF'].split(','),strict=True):
+    for suffix in NAMES:
         # Use a distinct host key, preserving all the P20 graph handles.
-        hc.load('batch_'+suffix+'.o',digest,'hc_'+suffix,key='hc_batch_'+suffix)
+        hc.load('batch_'+suffix+'.o','hc_'+suffix,key='hc_batch_'+suffix)
 
 
 def eligible(x,*args):

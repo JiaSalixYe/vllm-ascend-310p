@@ -2,12 +2,29 @@
 """Match the known W8A8 snapshot without contacting a model hub."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
 parser.add_argument("--size-only", action="store_true")
+parser.add_argument("--tp", type=int, help="check tensor parallel sharding before launch")
 args = parser.parse_args()
+if args.tp is not None:
+    tp = args.tp
+    if tp < 2:
+        parser.error("The 310P demo requires at least two chips")
+    config = json.loads((args.model / "config.json").read_text())
+    text = config.get("text_config", config)
+    for field in ("num_attention_heads", "linear_num_key_heads", "linear_num_value_heads",
+                  "moe_intermediate_size", "shared_expert_intermediate_size"):
+        if text[field] % tp:
+            parser.error(f"{field}={text[field]} cannot be split across TP{tp}")
+    # vLLM shards KV heads when possible and replicates whole heads otherwise.
+    kv = text["num_key_value_heads"]
+    if max(kv, tp) % min(kv, tp):
+        parser.error(f"{kv} KV heads cannot be sharded or replicated across TP{tp}")
+
 manifest = Path(__file__).resolve().parents[2] / "configs/weights.tsv"
 rows = manifest.read_text().splitlines()
 if len(rows) != 21:

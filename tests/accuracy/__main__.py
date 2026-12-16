@@ -10,7 +10,7 @@ import urllib.request
 from uuid import uuid4
 
 from .cases import P40, SUITES, build, cases, digest
-from .checks import checked_ids, compare, evaluate, repetition, validate
+from .checks import checked_ids, compare, evaluate, grade, repetition, validate
 
 RESULTS = Path(__file__).resolve().parents[2] / "results/accuracy"
 
@@ -56,12 +56,13 @@ def run_case(case, golden=None):
         raise ValueError("P40 generation stopped early")
     if not isinstance(choice["text"], str) or not choice["text"].strip():
         raise ValueError("Empty completion")
-    text = choice["text"].strip().replace("，", ",")
+    text = choice["text"].strip()
     if golden and answer:
         text = text.splitlines()[0] if text else ""
+    answer_ok, format_ok = grade(text, answer, case.kind)
     row = dict(name=case.name, prompt_sha256=key, input=len(prompt), budget=case.output,
                ids=ids, output_sha256=digest(ids), top=choice["logprobs"]["top_logprobs"],
-               finish=choice["finish_reason"], answer_ok=not answer or text == answer,
+               finish=choice["finish_reason"], answer_ok=answer_ok, format_ok=format_ok,
                max_repeat_32=repetition(ids))
     validate(row)
     return row
@@ -75,7 +76,7 @@ def main():
         if command != "compare":
             p.add_argument("suite", choices=SUITES)
         if command == "run":
-            p.add_argument("--profile", choices=["A", "B", "C", "D", "FP16"], required=True)
+            p.add_argument("--profile", choices=["A", "B", "C", "D", "generic", "FP16"], required=True)
             p.add_argument("--allow-inference", action="store_true", required=True)
         if command == "compare":
             p.add_argument("baseline", type=Path)
@@ -92,15 +93,24 @@ def main():
     if args.action == "compare":
         if args.baseline.samefile(args.candidate):
             parser.error("Use two different reports")
-        issues = compare(json.loads(args.baseline.read_text()), json.loads(args.candidate.read_text()), args.atol)
+        baseline = json.loads(args.baseline.read_text())
+        candidate = json.loads(args.candidate.read_text())
+        issues = compare(baseline, candidate, args.atol)
+        pairs = list(zip(baseline["rows"], candidate["rows"], strict=True))
+        exact_ids = sum(x["ids"] == y["ids"] for x, y in pairs)
+        exact_top = sum(x["ids"] == y["ids"] and x["top"] == y["top"] for x, y in pairs)
+        print(f"Exact generated IDs {exact_ids}/{len(pairs)} requests, "
+              f"exact IDs and returned top logprobs {exact_top}/{len(pairs)} requests", flush=True)
     else:
         RESULTS.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = RESULTS / f"{args.suite}-{args.profile}-{uuid4().hex}.json"
-        report = dict(schema=1, profile=args.profile, suite=args.suite, atol=args.atol, rows=[])
+        report = dict(schema=2, profile=args.profile, suite=args.suite, atol=args.atol, rows=[])
         for i, case in enumerate(cases(args.suite)):
             print(f"Running {i + 1}: {case.name}", flush=True)
             row = run_case(case, P40[i] if args.suite == "p40" else None)
             report["rows"].append(row)
+            if row["format_ok"] is not None:
+                print(f"answer_ok={row['answer_ok']}, format_ok={row['format_ok']}, finish={row['finish']}")
             print(f"tokens {row['input']} + {len(row['ids'])}, max_repeat_32={row['max_repeat_32']}")
         issues = evaluate(report, args.atol)
         report["issues"] = issues

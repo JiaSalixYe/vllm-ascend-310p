@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline build inside the pinned x86-64 image, without an NPU."""
+"""Offline build inside the pinned native image, without an NPU."""
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -90,6 +91,14 @@ def build_moe():
         check(out / path, digest)
 
 
+def cann_devlib(root):
+    # Prefer CANN's native symlink. Some images only provide the machine-specific path.
+    for path in (root / "devlib", root / f"{platform.machine()}-linux" / "devlib"):
+        if path.is_dir():
+            return path
+    raise FileNotFoundError(f"Missing native CANN devlib under {root}")
+
+
 def build_gdn(name, stem, source, headers):
     src = work / 'src' / name
     shutil.copytree(binary / 'src' / name, src)
@@ -100,7 +109,8 @@ def build_gdn(name, stem, source, headers):
     dest.mkdir(parents=True)
     env = dict(os.environ, HI_PYTHON='python3', TILINGKEY_PAR_COMPILE='1', BIN_FILENAME_HASHED='1',
                ASCEND_CUSTOM_OPP_PATH=str(base/'custom'))
-    env['LD_LIBRARY_PATH'] = env.get('LD_LIBRARY_PATH', '') + ':/usr/local/Ascend/cann/x86_64-linux/devlib'
+    devlib = cann_devlib(Path(env["ASCEND_HOME_PATH"]))
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (env.get("LD_LIBRARY_PATH"), str(devlib))))
     subprocess.run(['bash', script, src/(stem.split('_')[0]+'.py'), dest], env=env, check=True)
     meta = dest / (stem + '.json')
     data = json.loads(meta.read_text())
@@ -115,6 +125,9 @@ def build_gdn(name, stem, source, headers):
 
 if __name__ == '__main__':
     os.chdir(work)
+    if os.getenv("BUILD_RELEASE") == "1":
+        from release import prepare
+        prepare(Path("/upstream"), Path("/vllm-workspace/vllm-ascend/vllm_ascend"), out / "ascend")
     prepare_model()
     shutil.copytree('/hc', out / 'hc')
     build_hc()
@@ -126,6 +139,7 @@ if __name__ == '__main__':
                'arch20/epilogue/block/block_epilogue_gdn_fwdo_qkmask.hpp'])
     build_gdn('recurrent_gated_delta_rule_v310', 'RecurrentGatedDeltaRuleV310_6aff7d75e8b2117fc8ad1f974495c0d0',
               'attention', ['recurrent_gated_delta_rule_v310.h'])
-    for line in (configs / 'artifacts.sha256').read_text().splitlines():
+    manifest = "artifacts-release.sha256" if os.getenv("BUILD_RELEASE") == "1" else "artifacts.sha256"
+    for line in (configs / manifest).read_text().splitlines():
         digest, path = line.split()
         check(out / path, digest)

@@ -12,11 +12,12 @@ from unittest.mock import patch
 
 from . import __main__ as runner
 from .cases import P40, SHORT, SUITES, build, cases, digest
-from .checks import compare, evaluate, repetition
+from .checks import compare, evaluate, grade, repetition
 
 
 def encode(text, chat=False):
-    return list(map(ord, text))
+    ids = list(map(ord, text))
+    return [1, 2, *ids, 3] if chat else ids
 
 
 def top():
@@ -26,11 +27,12 @@ def top():
 def row(case, token=1):
     return dict(name=case.name, prompt_sha256=digest([1]), input=case.tokens or 12,
                 budget=case.output, ids=[token], top=[top()], answer_ok=True,
+                format_ok=None if case.kind == "station" else True,
                 finish="stop", output_sha256=digest([token]))
 
 
 def report(suite="basic"):
-    return dict(schema=1, profile="B", suite=suite, rows=list(map(row, cases(suite))))
+    return dict(schema=2, profile="B", suite=suite, rows=list(map(row, cases(suite))))
 
 
 class Framework(unittest.TestCase):
@@ -62,6 +64,79 @@ class Framework(unittest.TestCase):
                     self.assertEqual(len(ids), case.tokens)
                 self.assertLessEqual(len(ids) + case.output, 262144)
         self.assertEqual(len(cases("retrieval")), 21)
+
+    def test_chat_budget_and_raw_control(self):
+        chat, answer = build(cases("parallel")[-2], encode)
+        raw, control = build(cases("continuation")[0], encode)
+        self.assertEqual(answer, control)
+        self.assertEqual(len(chat), len(raw))
+        self.assertEqual(chat[:2], [1, 2])
+        self.assertEqual(chat[-1], 3)
+        self.assertEqual(raw[0], ord("请"))
+        self.assertEqual(raw[-1], ord("："))
+        for offset in (512, 3968, 6349):
+            self.assertEqual(chat[offset:offset+24], raw[offset:offset+24])
+        for bad in (lambda s, chat: [1], lambda s, chat: [2, 1, 1, 3] if chat else [1]):
+            with self.assertRaisesRegex(ValueError, "chat template"):
+                build(cases("parallel")[-2], bad)
+
+    def test_grade_whole_answer(self):
+        answer = "625814,381729,946213"
+        self.assertEqual(grade(answer, answer, "multi"), (True, True))
+        spaced = "625814， 381729 , 946213"
+        self.assertEqual(grade(spaced, answer, "multi"), (True, False))
+        self.assertEqual(grade(spaced, answer, "raw"), (False, False))
+        for bad in (answer + "\n" + answer, answer + "0", "625814,946213,381729",
+                    "625814,\n381729,946213", "625814,381 729,946213", "答案：" + answer):
+            self.assertEqual(grade(bad, answer, "multi"), (False, False))
+
+    def test_chat_request_and_raw_control(self):
+        def post(endpoint, data):
+            if endpoint == "tokenize":
+                if "messages" in data:
+                    self.assertTrue(data["add_generation_prompt"])
+                    self.assertFalse(data["chat_template_kwargs"]["enable_thinking"])
+                    return {"tokens": encode(data["messages"][0]["content"], True)}
+                return {"tokens": encode(data["prompt"])}
+            self.assertEqual(endpoint, "v1/completions")
+            self.assertFalse(data["ignore_eos"])
+            self.assertNotIn("stop", data)
+            self.assertEqual(len(data["prompt"]), 7936)
+            self.assertEqual(data["max_tokens"], 256)
+            text = "625814, 381729, 946213" if data["prompt"][0] == 1 else "625814,381729,946213\n后续"
+            choice = dict(token_ids=[1], text=text, finish_reason="stop",
+                          logprobs=dict(top_logprobs=[top()]))
+            return dict(choices=[choice], usage=dict(prompt_tokens=7936, completion_tokens=1))
+
+        with patch.object(runner, "post", post):
+            chat = runner.run_case(cases("parallel")[-2])
+            raw = runner.run_case(cases("continuation")[0])
+        self.assertTrue(chat["answer_ok"])
+        self.assertFalse(chat["format_ok"])
+        self.assertFalse(raw["answer_ok"])
+        self.assertNotEqual(chat["prompt_sha256"], raw["prompt_sha256"])
+
+    def test_legacy_and_invalid_format(self):
+        a = report()
+        a["schema"] = 1
+        for record in a["rows"]:
+            del record["format_ok"]
+        self.assertFalse(compare(a, copy.deepcopy(a), 0))
+        for value in (None, "true", 1):
+            b = report()
+            b["rows"][0]["format_ok"] = value
+            with self.assertRaisesRegex(ValueError, "format verdict"):
+                evaluate(b, 0)
+
+    def test_natural_stop_and_schema(self):
+        a = report("parallel")
+        r = a["rows"][-2]
+        r["format_ok"] = False
+        self.assertFalse(evaluate(a, 0))
+        r.update(finish="length", ids=[1]*256, output_sha256=digest([1]*256), top=[top()]*256)
+        self.assertIn("multi-8k: answer did not stop naturally", evaluate(a, 0))
+        with self.assertRaisesRegex(ValueError, "schema"):
+            compare(dict(a, schema=1), a, 0)
 
     def test_p40_offsets(self):
         ids, answer = build(cases("p40")[2], encode)
@@ -119,6 +194,27 @@ class Framework(unittest.TestCase):
         self.assertEqual(evaluate(a, 0), [])
         a["rows"][2] = row(SHORT[0], 2)
         self.assertEqual(evaluate(a, 0), ["after multi-256k: first token divergence at 1"])
+
+    def test_parallel(self):
+        plan = cases("parallel")
+        self.assertEqual(plan[0], plan[-1])
+        self.assertEqual([c.tokens for c in plan if c.tokens],
+                         [255, 256, 257, 2047, 2048, 2049, 4097, 7936])
+        self.assertTrue(all(c.tokens + c.output <= 9216 for c in plan))
+        a = report("parallel")
+        self.assertEqual(evaluate(a, 0), [])
+        a["rows"][-1] = row(SHORT[0], 2)
+        self.assertEqual(evaluate(a, 0), ["after multi-8k: first token divergence at 1"])
+        a["rows"][-2].update(answer_ok=False, format_ok=False)
+        self.assertIn("multi-8k: answer mismatch", evaluate(a, 0))
+
+    def test_equal_runs_can_both_fail(self):
+        a = report("parallel")
+        a["rows"][-2].update(answer_ok=False, format_ok=False)
+        self.assertEqual(compare(a, copy.deepcopy(a), 0), [
+            "baseline: multi-8k: answer mismatch",
+            "candidate: multi-8k: answer mismatch",
+        ])
 
     def test_repeat(self):
         self.assertEqual(repetition([1] * 35), 4)

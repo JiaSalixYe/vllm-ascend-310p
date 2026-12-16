@@ -8,16 +8,6 @@ import torch
 
 _target = ContextVar("qwen4_target_prefill", default=None)
 _controls = {}
-_hashes = {
-    "down98": "727f8137a21a5a6e7da4e13cc0a0be87b9bf179d2329d8f6ba92de7723958aa3",
-    "up100": "cd5bf75af2e4abc1d20bb8e0bf38085310004ffc9d4145b798029bfdb4f14dab",
-    "score83": "a13da74218eed0d2a72953765cf8448b11777540dbbc0d893d0d46ab17195df6",
-    "row80": "0716046690c37053a2aa31d7b6fae304cb45b5aed43681ea568ca7668cab0291",
-    "conv66": "f98489b1809c6b72648f3c2c6a19adba6983bd0bae017088c5f153497b0dd2c7",
-    "pv49": "cd7d6f331eae677129bf741bb363682d111cc9291ebf844e4abc6e04ce2980d4",
-    "pipe53": "581aefac11ddd352ea712b6d396f7c7d9fbff25a21af93fc8464fd748bdd6b91",
-    "wy54": "599ca9bec2dd6a7aac8588894093c71e5b33043ba4251f5d30dcad3b169817f0",
-}
 
 
 @contextmanager
@@ -45,7 +35,7 @@ def _kernel(name):
     from runtime_hc import handles, load, launch
 
     if name not in handles:
-        load(name + ".o", _hashes[name], name)
+        load(name + ".o", name)
     return launch
 
 

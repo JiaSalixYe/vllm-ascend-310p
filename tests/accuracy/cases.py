@@ -19,6 +19,10 @@ class Case:
     question: str = ""
     expected: str = ""
 
+    @property
+    def uses_chat(self):
+        return self.kind in ("chat", "single", "multi", "sum")
+
 
 SHORT = (
     Case("math", "chat", question="只回答数字，17 加 25 等于多少？", expected="42"),
@@ -27,7 +31,7 @@ SHORT = (
 )
 P40 = json.loads(Path(__file__).with_name("p40.json").read_text())
 LENGTHS = (4, 16, 32, 64, 128, 192, 256)
-SUITES = ("basic", "boundary", "retrieval", "isolation", "p40")
+SUITES = ("basic", "parallel", "boundary", "retrieval", "isolation", "p40", "continuation")
 
 
 def long_case(k, kind="multi"):
@@ -37,6 +41,13 @@ def long_case(k, kind="multi"):
 def cases(suite):
     if suite == "basic":
         return list(SHORT)
+    if suite == "parallel":
+        # Cross the generic prefill chunk, dense/sparse boundary and a full P96 chunk.
+        edges = [Case(f"edge-{n}", "station", n, 32)
+                 for n in (255, 256, 257, 2047, 2048, 2049, 4097)]
+        return [*SHORT, *edges, long_case(8), SHORT[0]]
+    if suite == "continuation":
+        return [long_case(8, "raw")]
     if suite == "boundary":
         return [Case(f"boundary-{n}", "station", n, 32) for n in
                 (2047, 2048, 2049, 4095, 4096, 4097, 49152, 81919, 81920, 81921)]
@@ -45,9 +56,21 @@ def cases(suite):
     if suite == "isolation":
         return [SHORT[0], long_case(256), SHORT[0], long_case(128), SHORT[0]]
     if suite == "p40":
-        return [Case(row["name"], "multi" if row["name"] == "full" else "station",
+        return [Case(row["name"], "raw" if row["name"] == "full" else "station",
                      row["input"], row["output"]) for row in P40]
     raise ValueError("Unknown suite")
+
+
+def chat_frame(encode):
+    """Extract the service's single-turn wrapper without re-tokenizing padded IDs."""
+    marker = "代码模板定位标记563079"
+    anchor = encode(marker, False)
+    wrapped = encode(marker, True)
+    matches = [i for i in range(len(wrapped)) if wrapped[i:i+len(anchor)] == anchor]
+    if not anchor or len(matches) != 1 or not matches[0] or matches[0] + len(anchor) >= len(wrapped):
+        raise ValueError("Cannot isolate the user message in the chat template")
+    start = matches[0]
+    return wrapped[:start], wrapped[start+len(anchor):]
 
 
 def build(case, encode):
@@ -63,7 +86,8 @@ def build(case, encode):
         for i in range(count)), False)
     if not rows:
         raise ValueError("Empty filler")
-    ids = []
+    # Count the wrapper inside the original context budget. Keep absolute record offsets.
+    ids, end_turn = chat_frame(encode) if case.uses_chat else ([], [])
 
     def pad(end):
         n = end - len(ids)
@@ -92,6 +116,6 @@ def build(case, encode):
         for offset, tag, code in zip(offsets, tags, codes):
             pad(offset)
             ids.extend(encode(f"\n【重要档案】{tag}的六位校验码为{code}。\n", False))
-    suffix = encode(tail, False)
+    suffix = encode(tail, False) + end_turn
     pad(case.tokens - len(suffix))
     return ids + suffix, answer

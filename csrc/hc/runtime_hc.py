@@ -1,6 +1,6 @@
 """Private ACL runtime handles. Single device per worker, preserve tensor lifetimes."""
 import ctypes as C
-import hashlib,os
+import hashlib
 from pathlib import Path
 import torch
 from hc_abi import launch_host
@@ -16,7 +16,11 @@ def check(status,what):
         raise RuntimeError((what,status,acl.aclGetRecentErrMsg()))
 
 
-def load(file,sha,name,*,key=None):
+def load(file, name, *, key=None):
+    manifest = "/qwen4-moe.sha256" if file in ("down98.o", "up100.o") else "/qwen4-artifacts.sha256"
+    hashes = {name: digest for digest, name in
+              (line.split() for line in Path(manifest).read_text().splitlines())}
+    sha = hashes["hc/" + file]
     path=Path('/hc')/file
     if hashlib.sha256(path.read_bytes()).hexdigest()!=sha:
         raise ValueError(file)
@@ -42,10 +46,8 @@ def gate(x,g):
     return y
 
 
-def init(with_combine=False):
-    if with_combine:
-        load('combine5.o','e50c071f8f6b3c6ed4550a61ade8e2ca61cfdbd68a831301a265df0bf4687e2a','hc_combine')
-    load('hc4.o','cb08c0dfd4cce539ccb93199c2d9908acf22bf9cc45a03d3a30a9f74a7651cf5','hc_gate')
+def init():
+    load('hc4.o', 'hc_gate')
 
 
 def validate_combine(x,block,scales,gamma):
@@ -76,6 +78,5 @@ def split_combine(x,block,scales,gamma):
 
 
 def init_split():
-    hashes=os.environ['P20_SPLIT_PROOF'].split(',')
-    for stage,digest in zip(('square','affine'),hashes,strict=True):
-        load(stage+'.o',digest,'hc_'+stage)
+    for stage in ('square', 'affine'):
+        load(stage + '.o', 'hc_' + stage)

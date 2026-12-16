@@ -1,4 +1,4 @@
-# Modified for Qwen4 TP2 on Ascend 310P (community fork).
+# Modified for Qwen4 on Ascend 310P (community fork).
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,6 +15,7 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+import sys
 from collections.abc import Callable
 from functools import lru_cache
 from itertools import islice
@@ -64,10 +65,15 @@ hc_ops = torch_hc if is_310p() else triton_hc
 upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
-import sys
-sys.path.insert(0,"/hc")
-from model_hc import install as _install_hc
-_install_hc(upstream_hc, hc_ops, True)
+from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED, TP
+
+if OPTIMIZED:
+    sys.path.insert(0, "/hc")
+    from model_hc import install as _install_hc
+
+    _install_hc(upstream_hc, hc_ops, True)
+else:
+    upstream_hc.hc_gate_mix = hc_ops.hc_gate_mix
 upstream_hc.hc_silu = hc_ops.hc_silu
 upstream_hc.GatedResidual = AscendTextGatedResidual
 
@@ -119,6 +125,8 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel = vllm_config.parallel_config
+        if is_310p() and parallel.tensor_parallel_size != TP:
+            raise ValueError("QWEN4_TP must match --tensor-parallel-size for HC dispatch")
         use_pcp = parallel.prefill_context_parallel_size > 1
         if use_pcp:
             if parallel.decode_context_parallel_size != 1:

@@ -6,6 +6,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
+from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
@@ -30,7 +31,20 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         )
         max_len = vllm_config.model_config.max_model_len
         self._graph_long_qsa = None
-        if max_len > budget:
+        if max_len > budget and not OPTIMIZED:
+            if max_requests != 1 or capacity not in (1, 2) or max_len % 4 or budget != 2048:
+                raise ValueError("Generic QSA graph expects one sequence and aligned K=0/1 geometry")
+            self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
+            self._graph_group_columns = torch.arange(max_len // 4, device=device, dtype=torch.long)
+            self._graph_long_qsa = (
+                torch.zeros(capacity, device=device, dtype=torch.long),
+                torch.zeros(1, device=device, dtype=torch.long),
+                torch.zeros(capacity, device=device, dtype=torch.long),
+                torch.zeros_like(self._graph_main_columns),
+                torch.zeros_like(self._graph_group_columns),
+            )
+            self._generic_replayed = False
+        elif max_len > budget:
             if max_requests != 1 or capacity not in (1, 2) or max_len != 262145 or budget != 2048:
                 raise ValueError("310P long QSA graph requires one request and at most two queries at 262144")
             # Fixed addresses throughout replay. Both rows share the
@@ -105,7 +119,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         capture = kwargs.get("for_capture", args[6] if len(args) > 6 else False)
         mode = kwargs.get("cudagraph_mode", args[1] if len(args) > 1 else None)
         active = self._decode_graph and (mode == CUDAGraphMode.FULL or capture)
-        if (active and not capture and self._graph_long_qsa is not None
+        if (OPTIMIZED and active and not capture and self._graph_long_qsa is not None
                 and batch.pcp is None and not getattr(batch,"is_dummy",False)
                 and batch.num_reqs == batch.num_reqs_after_padding == 1
                 and batch.num_tokens == batch.num_tokens_after_padding == 2
@@ -122,7 +136,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             layer.ngram_embedding.use_310p_graph_rows = active
         from vllm.v1.attention.backends.short_conv_attn import PleShortConvAttentionMetadata
 
-        if self._decode_graph and not capture and batch.num_reqs == 1 and self._graph_long_qsa is not None:
+        if OPTIMIZED and self._decode_graph and not capture and batch.num_reqs == 1 and self._graph_long_qsa is not None:
             start = int(batch.num_computed_tokens_np[0])
             if start >= 262140:
                 print('P18_TAIL', start, batch.num_tokens, active, flush=True)
@@ -157,17 +171,27 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             main = metadata[layer.layer_name]
             side = metadata[layer.indexer.raw_key_cache.prefix]
             compressed = metadata[layer.indexer.compressed_key_cache.prefix]
-            pos, raw_page, main_slot, kv_rows, group_rows, group_meta, table, mask, last = long_inputs
+            pos, raw_page, main_slot, kv_rows, group_rows = long_inputs[:5]
             if live != tokens or tokens != pos.numel() or batch.num_reqs != 1:
                 raise ValueError("long verify requires one full, unpadded request")
             pos.copy_(side.logical_positions[:live])
-            group_meta.copy_(self._group_lookup.index_select(0,pos))
+            if OPTIMIZED:
+                long_inputs[5].copy_(self._group_lookup.index_select(0, pos))
             raw_page.copy_(side.block_table[0, :1])
             main_slot.copy_(main.slot_mapping[:live])
             page = layer.kv_cache[0].shape[1]
             group_cache = layer.indexer.compressed_key_cache.kv_cache
             group_page = group_cache.shape[2] if group_cache.shape[1] == 1 else group_cache.shape[1]
-            if page!=1152 or group_page!=288:
+            if not OPTIMIZED:
+                from .qsa_fallback import refresh_rows
+
+                refresh_rows(kv_rows, self._graph_main_columns, main.block_table[0], page, pos[-1:])
+                refresh_rows(group_rows, self._graph_group_columns, compressed.block_table[0],
+                             group_page, pos[-1:] // 4)
+                if not self._generic_replayed:
+                    print("QWEN4_GENERIC_REPLAY", tokens, page, group_page, flush=True)
+                    self._generic_replayed = True
+            elif page!=1152 or group_page!=288:
                 raise ValueError("unexpected linear QSA page sizes")
         elif live and self._graph_qsa_layers:
             layer = self._graph_qsa_layers[0]

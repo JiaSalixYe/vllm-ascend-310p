@@ -97,8 +97,14 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.draft_vllm_config)
-        from vllm_ascend._310p.models.qwen4_exp.draft import install
-        install(draft_model, target_model)
+        from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+
+        if OPTIMIZED:
+            from vllm_ascend._310p.models.qwen4_exp.draft import install
+            install(draft_model, target_model)
+        else:
+            # Keep vLLM's vocabulary sharding and exact draft projection.
+            print("QWEN4_GENERIC_MTP native draft logits", flush=True)
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = spec_config.draft_model_config.hf_config if spec_config is not None else None
         self.share_mtp_topk_indices = (

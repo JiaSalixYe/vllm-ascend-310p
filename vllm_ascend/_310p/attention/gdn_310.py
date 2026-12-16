@@ -358,18 +358,25 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
 
 def _bounded_prefill(chunk, step, **args):
     """Finish incomplete WY blocks with the same FP16 checkpoints as Decode."""
-    n = args["v"].shape[1]
+    v, k = args["v"], args["k"]
+    n = v.shape[1]
     body = n // 64 * 64
     state = args["initial_state"]
     if (n == body or args["cu_seqlens"].numel() != 2 or state is None
-            or state.shape != (1, 16, 128, 128) or state.dtype != torch.float16
+            or state.dtype != torch.float16
             or not args["output_final_state"] or args["head_first"]
             or not args["use_qk_l2norm_in_kernel"] or torch.npu.is_current_stream_capturing()):
         return chunk(**args)
+    # The recurrent state is [sequence, local V heads, value dim, key dim].
+    # Keep the 310P kernel's dimension guard, independent of the TP degree.
+    if (v.ndim != 4 or k.ndim != 4 or v.shape[-1] != 128 or k.shape[-1] != 128
+            or v.shape[:2] != (1, n) or k.shape[:2] != (1, n) or args["q"].shape != k.shape
+            or not k.shape[2] or not v.shape[2] or v.shape[2] % k.shape[2]
+            or args["g"].shape != v.shape[:3] or args["beta"].shape != v.shape[:3]
+            or state.shape != (1, v.shape[2], v.shape[-1], k.shape[-1])):
+        return chunk(**args)
     names = ("q", "k", "v", "g", "beta")
     seq = [args[key] for key in names]
-    if any(x.shape[:2] != (1, n) for x in seq):
-        return chunk(**args)
     out = []
     if body:
         part = dict(args, cu_seqlens=args["cu_seqlens"].new_tensor([0, body]))
@@ -378,7 +385,7 @@ def _bounded_prefill(chunk, step, **args):
         y, state = chunk(**part)
         out.append(y)
     # Reuse one private slot for the tail, leaving the caller's state untouched.
-    scratch = args["initial_state"].new_zeros((3, 16, 128, 128))
+    scratch = args["initial_state"].new_zeros((3, *args["initial_state"].shape[1:]))
     scratch[1:2].copy_(state)
     cu = torch.tensor([0, 1], device=state.device, dtype=torch.int32)
     slots = torch.tensor([1], device=state.device, dtype=torch.int32)

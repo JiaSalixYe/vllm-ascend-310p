@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch_npu
+from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
@@ -912,13 +913,14 @@ class NPUModelRunner310V2(NPUModelRunner):
         with allocation_context:
             kv_caches_dict = self._allocate_kv_cache_tensors(kv_cache_config, shared_layers)
         self.kv_caches: list[Any] = list(kv_caches_dict.values())
-        states=[t for entry in self.kv_caches if isinstance(entry,list) for t in entry]
-        groups={i for i,g in enumerate(kv_cache_config.kv_cache_groups)
-                if any(isinstance(s,MambaSpec) for s in get_group_layer_layouts(g).values())}
-        if not states or any(t.shape[0]!=3 for t in states):
-            raise ValueError('missing compact states')
-        bind_tables(self.block_tables,groups,states)
-        print('P38_BOUND',len(states),sorted(groups),flush=True)
+        if OPTIMIZED and self.vllm_config.parallel_config.tensor_parallel_size == 2:
+            states=[t for entry in self.kv_caches if isinstance(entry,list) for t in entry]
+            groups={i for i,g in enumerate(kv_cache_config.kv_cache_groups)
+                    if any(isinstance(s,MambaSpec) for s in get_group_layer_layouts(g).values())}
+            if not states or any(t.shape[0]!=3 for t in states):
+                raise ValueError('missing compact states')
+            bind_tables(self.block_tables,groups,states)
+            print('P38_BOUND',len(states),sorted(groups),flush=True)
 
         bind_kv_cache_to_layers(
             kv_caches_dict,
@@ -1019,36 +1021,37 @@ class NPUModelRunner310V2(NPUModelRunner):
             else {}
         )
         slot_caches: dict[tuple[Any, ...], Any] = {}
-        if (self.max_num_reqs!=1 or self.cache_config.enable_prefix_caching
-                or self.vllm_config.num_speculative_tokens!=1 or kv_cache_config.num_blocks!=240
-                or self._needs_kv_cache_zeroing_310p(kv_cache_config)):
-            raise ValueError('P38 requires one uncached K=1 request, 240 blocks')
-        states={n for n,s in layer_specs.items() if isinstance(s,MambaSpec)}
-        state_groups={layer_group_ids[n] for n in states}
-        if (state_groups!={2,3,4,5} or self.block_tables.blocks_per_kv_block[1]!=1 or
-                self.block_tables.block_tables_cpu[1].shape[1]!=228):
-            raise ValueError('unexpected QSA table layout')
-        if not states or any((layer_group_ids[n] in state_groups)!=(n in states) for n in layer_specs):
-            raise ValueError('P38 expects disjoint recurrent groups')
-        if any(self.block_tables.blocks_per_kv_block[g]!=1 for g in state_groups):
-            raise ValueError('incompatible state paging')
-        cost=0
-        for n,s in layer_specs.items():
-            if n in states:
-                cost+=3*s.page_size_bytes
-            elif getattr(layer_backends[n],"uses_qsa_page_major_kv_view",False):
-                if layer_group_ids[n]!=1 or s.block_size!=1152:
-                    raise ValueError('unexpected P39 KV layout')
-                cost+=240*2*s.block_size*s.num_kv_heads*s.head_size*get_dtype_size(s.dtype)
-            elif layer_backends[n].get_name().startswith("QWEN4_EXP_QSA"):
-                if (s.num_states==288)!=(layer_group_ids[n]==1):
-                    raise ValueError('unexpected P39 compressed layout')
-                cost+=240*s.num_states*s.head_size*get_dtype_size(s.dtype)
-            else:
-                raise ValueError('P38 requires QSA caches')
-        print('P38_PLAN',len(states),sorted(state_groups),cost,flush=True)
-        if cost>5*1024**3:
-            raise ValueError('P38 compact cache budget exceeded')
+        if OPTIMIZED and self.vllm_config.parallel_config.tensor_parallel_size == 2:
+            if (self.max_num_reqs!=1 or self.cache_config.enable_prefix_caching
+                    or self.vllm_config.num_speculative_tokens!=1 or kv_cache_config.num_blocks!=240
+                    or self._needs_kv_cache_zeroing_310p(kv_cache_config)):
+                raise ValueError('P38 requires one uncached K=1 request, 240 blocks')
+            states={n for n,s in layer_specs.items() if isinstance(s,MambaSpec)}
+            state_groups={layer_group_ids[n] for n in states}
+            if (state_groups!={2,3,4,5} or self.block_tables.blocks_per_kv_block[1]!=1 or
+                    self.block_tables.block_tables_cpu[1].shape[1]!=228):
+                raise ValueError('unexpected QSA table layout')
+            if not states or any((layer_group_ids[n] in state_groups)!=(n in states) for n in layer_specs):
+                raise ValueError('P38 expects disjoint recurrent groups')
+            if any(self.block_tables.blocks_per_kv_block[g]!=1 for g in state_groups):
+                raise ValueError('incompatible state paging')
+            cost=0
+            for n,s in layer_specs.items():
+                if n in states:
+                    cost+=3*s.page_size_bytes
+                elif getattr(layer_backends[n],"uses_qsa_page_major_kv_view",False):
+                    if layer_group_ids[n]!=1 or s.block_size!=1152:
+                        raise ValueError('unexpected P39 KV layout')
+                    cost+=240*2*s.block_size*s.num_kv_heads*s.head_size*get_dtype_size(s.dtype)
+                elif layer_backends[n].get_name().startswith("QWEN4_EXP_QSA"):
+                    if (s.num_states==288)!=(layer_group_ids[n]==1):
+                        raise ValueError('unexpected P39 compressed layout')
+                    cost+=240*s.num_states*s.head_size*get_dtype_size(s.dtype)
+                else:
+                    raise ValueError('P38 requires QSA caches')
+            print('P38_PLAN',len(states),sorted(state_groups),cost,flush=True)
+            if cost>5*1024**3:
+                raise ValueError('P38 compact cache budget exceeded')
 
         for kv_cache_tensor in kv_cache_config.kv_cache_tensors:
             layer_names = [name for name in get_kv_cache_tensor_layers(kv_cache_tensor) if name not in shared_layers]
@@ -1138,7 +1141,8 @@ class NPUModelRunner310V2(NPUModelRunner):
                     # Hybrid recurrent state stays ND (int8 raw plus views).
                     # Main's descriptor.size is the entire virtual backing;
                     # private 310P state uses only this layer's pages.
-                    num_blocks = 3  # null, accepted, speculative
+                    if OPTIMIZED and self.vllm_config.parallel_config.tensor_parallel_size == 2:
+                        num_blocks = 3  # null, accepted, speculative
                     raw_size = num_blocks * kv_cache_spec.page_size_bytes
 
                     def allocate_mamba_cache(

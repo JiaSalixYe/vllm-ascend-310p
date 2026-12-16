@@ -13,20 +13,37 @@ if __name__ == "__main__":
         sys.exit("Run without -O to enable assertions")
     root = Path(__file__).resolve().parents[2]
     model = str(Path(sys.argv[1]).resolve(strict=True))
+    release = os.getenv("QWEN4_IMAGE", "main") == "release"
+    output = "build/qwen4-release" if release else "build/qwen4-current"
+    artifacts = "artifacts-release" if release else "artifacts"
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for name in ("scripts", "configs", "vllm_ascend", "build/qwen4-current"):
+        for name in ("scripts", "configs", "vllm_ascend", output):
             shutil.copytree(root / name, work / name)
         shutil.copy(root / "versions.toml", work)
         docker = work / "docker"
-        docker.write_text('#!/bin/sh\necho "$*" >> docker.log\n')
+        docker.write_text('''#!/bin/sh
+echo "$*" >> docker.log
+if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
+''')
         docker.chmod(0o755)
         log = work / "docker.log"
 
-        def run(*args, status=0, prefill=None):
+        def run(*args, status=0, prefill=None, tp=None, devices=None, memory=None, route=None, mode=None):
             log.write_text("")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
-            env.pop("QWEN4_PREFILL", None)
+            for key in ("QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL", "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE"):
+                env.pop(key, None)
+            if route is not None:
+                env["QWEN4_PATH"] = route
+            if mode is not None:
+                env["QWEN4_MODE"] = mode
+            if memory is not None:
+                env["QWEN4_HOST_MEMORY_GIB"] = memory
+            if tp is not None:
+                env["QWEN4_TP"] = tp
+            if devices is not None:
+                env["QWEN4_DEVICES"] = devices
             if prefill is not None:
                 env["QWEN4_PREFILL"] = prefill
             result = subprocess.run(
@@ -42,17 +59,59 @@ if __name__ == "__main__":
             run(*invalid, status=2)
         assert "--runtime=ascend" not in run(model, "--check")
         run(model, prefill="unknown", status=2)
+        for bad in ("", "0", "1", "3", "6", "08", "12", "32", "-2", "2+2"):
+            run(model, tp=bad, status=2)
+        run(model, tp="8", memory="0", status=2)
+        run(model, tp="8", devices="0,1,2,3", status=2)
+        run(model, tp="4", prefill="p101", status=2)
+        for bad in ("0,1", "0,1,1,2", "0,1,2,3,0", "0,1,2,", "0,1,2,03"):
+            run(model, tp="4", devices=bad, status=2)
+        run(model, tp="4", route="tp2", status=2)
+        run(model, tp="2", route="generic", prefill="p96", status=2)
+        run(model, mode="eager", status=2)
+        run(model, route="generic", mode="invalid", status=2)
+        for tp in ("2", "4", "8", "16"):
+            route = "generic" if tp == "2" else None
+            assert "--runtime=ascend" not in run(model, "--check", tp=tp, route=route)
+            multi = run(model, tp=tp, route=route)
+            devices = ",".join(map(str, range(int(tp))))
+            assert f"ASCEND_VISIBLE_DEVICES={devices} " in multi
+            assert f"--tensor-parallel-size {tp} " in multi and f"QWEN4_TP={tp} " in multi
+            assert "--max-model-len 9216" in multi and "QWEN4_PATH=generic" in multi
+            assert "P29_BATCH=1" not in multi and "QWEN4_PREFILL=generic" in multi
+            assert "--memory=18g --memory-swap=18g" in multi
+            for mode in ("graph-mtp", "graph", "eager-mtp", "eager"):
+                cmd = multi if mode == "graph-mtp" else run(model, tp=tp, route=route, mode=mode)
+                assert ("--speculative-config" in cmd) == mode.endswith("mtp")
+                assert ("--enforce-eager" in cmd) == mode.startswith("eager")
+                assert ("--compilation-config" in cmd) == mode.startswith("graph")
+                if mode.startswith("graph"):
+                    width = 2 if mode.endswith("mtp") else 1
+                    assert f'"cudagraph_capture_sizes":[{width}]' in cmd
+        assert "--enforce-eager" in run(model, tp="4", prefill="eager")
+        custom = run(model, tp="4", devices="2,3,0,1", memory="40")
+        assert "ASCEND_VISIBLE_DEVICES=2,3,0,1" in custom
+        assert "--memory=40g --memory-swap=40g" in custom
         for mode in ("p96", "p96-base"):
             assert "QWEN4_PREFILL=" + mode in run(model, prefill=mode)
-        obj = work / "build/qwen4-current/hc/up100.o"
+        obj = work / output / "hc/up100.o"
         if obj.exists():
             assert "QWEN4_PREFILL=p101" in run(model, prefill="p101")
             obj.write_bytes(b"bad")
-        run(model, prefill="p101", status=1)
+        run(model, prefill="p101", status=2 if release else 1)
         launch = run(model)
+        assert "QWEN4_PATH=tp2" in launch and "P29_BATCH=1" in launch
+        assert "--tensor-parallel-size 2" in launch and "--speculative-config" in launch
         assert "QWEN4_PREFILL=p96" in launch and "--no-async-scheduling" in launch
         assert "--runtime=ascend" in launch and launch.count("/kernel/ascend310p/") == 4
-        for folder, manifest in [(".", "overlay"), ("build/qwen4-current", "artifacts")]:
+        assert f"/{artifacts}.sha256:/qwen4-artifacts.sha256:ro" in launch
+        if release:
+            assert "/ascend:/vllm-workspace/vllm-ascend/vllm_ascend:ro" in launch
+            unexpected = work / output / "ascend/unexpected.py"
+            unexpected.touch()
+            run(model, "--check", status=1)
+            unexpected.unlink()
+        for folder, manifest in [(".", "overlay"), (output, artifacts)]:
             for line in (work / "configs" / (manifest + ".sha256")).read_text().splitlines():
                 path = work / folder / line.split()[1]
                 original = path.read_bytes()
