@@ -9,6 +9,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("model", type=Path)
 parser.add_argument("--size-only", action="store_true")
 parser.add_argument("--tp", type=int, help="check tensor parallel sharding before launch")
+parser.add_argument("--max-model-len", type=int)
 args = parser.parse_args()
 if args.tp is not None:
     tp = args.tp
@@ -16,6 +17,8 @@ if args.tp is not None:
         parser.error("The 310P demo requires at least two chips")
     config = json.loads((args.model / "config.json").read_text())
     text = config.get("text_config", config)
+    if args.max_model_len is not None and not 1 <= args.max_model_len <= text["max_position_embeddings"]:
+        parser.error(f"Requested context exceeds model position range (1..{text['max_position_embeddings']})")
     for field in ("num_attention_heads", "linear_num_key_heads", "linear_num_value_heads",
                   "moe_intermediate_size", "shared_expert_intermediate_size"):
         if text[field] % tp:

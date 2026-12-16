@@ -654,7 +654,10 @@ class NPUModelRunner310V2(NPUModelRunner):
             num_active_loras: int,
             max_query_len: int | None = None,
         ) -> BatchExecutionDescriptor:
-            if runner._force_eager_pc_batch or runner._force_eager_spec_batch:
+            # Generic decode graphs have one set of physical page indices.
+            # Never replay them for a packed batch, even if token counts match.
+            if ((not OPTIMIZED and num_reqs > 1)
+                    or runner._force_eager_pc_batch or runner._force_eager_spec_batch):
                 return BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
                     num_tokens=num_tokens,

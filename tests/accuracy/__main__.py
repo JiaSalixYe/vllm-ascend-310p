@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Explicit opt-in client. No model imports, container management or remote hosts."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, wait
 import json
 import math
 from pathlib import Path
 import sys
+from threading import Barrier, BrokenBarrierError
 import urllib.error
 import urllib.request
 from uuid import uuid4
@@ -25,7 +27,10 @@ def post(endpoint, payload):
     req = urllib.request.Request("http://127.0.0.1:8000/" + endpoint,
                                  json.dumps(dict(model="qwen4", **payload)).encode(),
                                  {"Content-Type": "application/json"})
-    with client.open(req, timeout=1800) as response:
+    # Generic paged QSA can take more than 30 minutes for a full 256K prefill.
+    prompt = payload.get("prompt")
+    long_request = endpoint == "v1/completions" and isinstance(prompt, list) and len(prompt) >= 128 * 1024
+    with client.open(req, timeout=5000 if long_request else 1800) as response:
         return json.load(response)
 
 
@@ -38,7 +43,7 @@ def encode(text, chat):
     return checked_ids(post("tokenize", payload)["tokens"])
 
 
-def run_case(case, golden=None):
+def run_case(case, golden=None, *, barrier=None):
     prompt, answer = build(case, encode)
     key = digest(prompt)
     if golden and key != golden["prompt_sha256"]:
@@ -46,6 +51,8 @@ def run_case(case, golden=None):
     payload = dict(prompt=prompt, max_tokens=case.output, temperature=0, seed=310,
                    ignore_eos=bool(golden), return_token_ids=True,
                    logprobs=5, return_tokens_as_token_ids=True)
+    if barrier is not None:
+        barrier.wait(timeout=30)
     reply = post("v1/completions", payload)
     choice, = reply["choices"]
     ids = checked_ids(choice["token_ids"])
@@ -66,6 +73,36 @@ def run_case(case, golden=None):
                max_repeat_32=repetition(ids))
     validate(row)
     return row
+
+
+def running_requests():
+    client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with client.open("http://127.0.0.1:8000/metrics", timeout=10) as response:
+        gauges = [float(line.split()[-1]) for line in response.read().decode().splitlines()
+                  if line.startswith("vllm:num_requests_running{")]
+    if len(gauges) != 1 or not gauges[0].is_integer() or gauges[0] < 0:
+        raise ValueError("Expected one engine request gauge")
+    return int(gauges[0])
+
+
+def run_concurrent(plan, report):
+    # Match the same four prompts by submission order, never by completion time.
+    width = (len(plan) - 2) // 2
+    if running_requests():
+        raise ValueError("Use an idle, dedicated service for concurrent tests")
+    rows = report["rows"]
+    rows.extend(run_case(case) for case in plan[:1 + width])
+    barrier = Barrier(width)
+    peak = 0
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        pending = [pool.submit(run_case, case, barrier=barrier) for case in plan[1 + width:-1]]
+        while not all(f.done() for f in pending):
+            peak = max(peak, running_requests())
+            wait(pending, timeout=0.1)
+        rows.extend(f.result() for f in pending)
+    rows.append(run_case(plan[-1]))
+    report["peak_running"] = peak
+    print(f"Observed peak running requests: {peak}/{width}")
 
 
 def main():
@@ -105,13 +142,17 @@ def main():
         RESULTS.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = RESULTS / f"{args.suite}-{args.profile}-{uuid4().hex}.json"
         report = dict(schema=2, profile=args.profile, suite=args.suite, atol=args.atol, rows=[])
-        for i, case in enumerate(cases(args.suite)):
-            print(f"Running {i + 1}: {case.name}", flush=True)
-            row = run_case(case, P40[i] if args.suite == "p40" else None)
-            report["rows"].append(row)
-            if row["format_ok"] is not None:
-                print(f"answer_ok={row['answer_ok']}, format_ok={row['format_ok']}, finish={row['finish']}")
-            print(f"tokens {row['input']} + {len(row['ids'])}, max_repeat_32={row['max_repeat_32']}")
+        plan = cases(args.suite)
+        if args.suite == "concurrent":
+            run_concurrent(plan, report)
+        else:
+            for i, case in enumerate(plan):
+                print(f"Running {i + 1}: {case.name}", flush=True)
+                row = run_case(case, P40[i] if args.suite == "p40" else None)
+                report["rows"].append(row)
+                if row["format_ok"] is not None:
+                    print(f"answer_ok={row['answer_ok']}, format_ok={row['format_ok']}, finish={row['finish']}")
+                print(f"tokens {row['input']} + {len(row['ids'])}, max_repeat_32={row['max_repeat_32']}")
         issues = evaluate(report, args.atol)
         report["issues"] = issues
         with target.open("x") as f:
@@ -125,6 +166,6 @@ def main():
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, urllib.error.URLError) as exc:
+    except (OSError, BrokenBarrierError, ValueError, KeyError, TypeError, IndexError, AttributeError, urllib.error.URLError) as exc:
         print(f"Invalid run or report: {exc}", file=sys.stderr)
         sys.exit(2)

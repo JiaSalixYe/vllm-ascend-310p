@@ -362,7 +362,29 @@ def _bounded_prefill(chunk, step, **args):
     n = v.shape[1]
     body = n // 64 * 64
     state = args["initial_state"]
-    if (n == body or args["cu_seqlens"].numel() != 2 or state is None
+    cu = args["cu_seqlens"]
+    # Packed prefills can have partial tails even when the batch is aligned.
+    # Apply the same checkpoint rule independently, never across a boundary.
+    if (cu.numel() > 2 and state is not None and state.size(0) == cu.numel() - 1
+            and args["output_final_state"] and not args["head_first"]
+            and not torch.npu.is_current_stream_capturing()):
+        starts = cu.cpu().tolist()
+        if starts[0] != 0 or starts[-1] != n or any(a > b for a, b in zip(starts, starts[1:])):
+            raise ValueError("Invalid packed GDN query boundaries")
+        outputs, states = [], []
+        for i, (a, b) in enumerate(zip(starts, starts[1:])):
+            initial = state[i:i + 1]
+            if a == b:
+                states.append(initial)
+                continue
+            part = dict(args, cu_seqlens=cu.new_tensor([0, b - a]), initial_state=initial)
+            for name in ("q", "k", "v", "g", "beta"):
+                part[name] = args[name][:, a:b].contiguous()
+            y, final = _bounded_prefill(chunk, step, **part)
+            outputs.append(y)
+            states.append(final)
+        return (torch.cat(outputs, dim=1) if outputs else v), torch.cat(states, dim=0)
+    if (n == body or cu.numel() != 2 or state is None
             or state.dtype != torch.float16
             or not args["output_final_state"] or args["head_first"]
             or not args["use_qk_l2norm_in_kernel"] or torch.npu.is_current_stream_capturing()):

@@ -102,9 +102,17 @@ def evaluate(report, atol):
             for key in ("prompt_sha256", "output_sha256"):
                 if row[key] != P40[i][key]:
                     issues.append(f"{case.name}: historical {key} differs")
-        if ((suite == "isolation" and i in (2, 4)) or
-                (suite == "parallel" and i == len(plan) - 1)):
+        if ((suite in ("isolation", "long256") and i in (2, 4)) or
+                (suite in ("parallel", "concurrent") and i == len(plan) - 1)):
             issues.extend(f"after {rows[i-1]['name']}: {e}" for e in compare_rows(rows[0], row, atol))
+    if suite == "concurrent":
+        width = (len(plan) - 2) // 2
+        peak = report.get("peak_running")
+        if type(peak) is not int or peak != width:
+            issues.append(f"expected {width} requests running together, observed {peak}")
+        for solo, batch in zip(rows[1:1+width], rows[1+width:-1], strict=True):
+            if solo["prompt_sha256"] != batch["prompt_sha256"] or solo["ids"] != batch["ids"]:
+                issues.append(f"{solo['name']}: serial and concurrent token IDs differ")
     return issues
 
 

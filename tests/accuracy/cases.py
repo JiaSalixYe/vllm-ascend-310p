@@ -31,7 +31,7 @@ SHORT = (
 )
 P40 = json.loads(Path(__file__).with_name("p40.json").read_text())
 LENGTHS = (4, 16, 32, 64, 128, 192, 256)
-SUITES = ("basic", "parallel", "boundary", "retrieval", "isolation", "p40", "continuation")
+SUITES = ("basic", "parallel", "concurrent", "long256", "boundary", "retrieval", "isolation", "p40", "continuation")
 
 
 def long_case(k, kind="multi"):
@@ -41,6 +41,13 @@ def long_case(k, kind="multi"):
 def cases(suite):
     if suite == "basic":
         return list(SHORT)
+    if suite == "concurrent":
+        prompts = [Case(f"copy-{i}", "chat", output=48, expected=code,
+                        question="请原样输出这组数字，只输出数字，不要添加其他文字：" + code)
+                   for i, code in enumerate(("631846251790", "816547901326", "319402876155", "710938462589"))]
+        return [SHORT[0], *prompts, *prompts, SHORT[0]]
+    if suite == "long256":
+        return [SHORT[0], long_case(8), SHORT[0], long_case(256), SHORT[0]]
     if suite == "parallel":
         # Cross the generic prefill chunk, dense/sparse boundary and a full P96 chunk.
         edges = [Case(f"edge-{n}", "station", n, 32)

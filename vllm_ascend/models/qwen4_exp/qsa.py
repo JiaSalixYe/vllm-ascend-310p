@@ -1194,32 +1194,23 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             tp = vllm_config.parallel_config.tensor_parallel_size
             from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
             self._use_reference_qsa = not OPTIMIZED
-            if self._use_reference_qsa and (
-                vllm_config.model_config.max_model_len > 9216
-                or vllm_config.scheduler_config.max_num_batched_tokens > 256
-                or vllm_config.scheduler_config.max_num_seqs != 1
-                or vllm_config.parallel_config.data_parallel_size != 1
-                or vllm_config.parallel_config.pipeline_parallel_size != 1
-            ):
-                raise ValueError("310P generic requires one sequence, DP1, PP1, at most 9216 tokens and chunks up to 256")
-            if self._long_qsa_310 and (
-                vllm_config.model_config.max_model_len > 262145
-                or vllm_config.model_config.dtype != torch.float16
-                or (speculative is not None and (speculative.method != "mtp" or speculative.num_speculative_tokens != 1))
-                or vllm_config.scheduler_config.max_num_seqs != 1
+            if (self._use_reference_qsa or self._long_qsa_310) and (
+                vllm_config.model_config.dtype != torch.float16
                 or tp < 2
                 or vllm_config.parallel_config.data_parallel_size != 1
                 or vllm_config.parallel_config.pipeline_parallel_size != 1
             ):
-                raise ValueError(
-                    "310P long QSA requires FP16, TP >= 2, one sequence, DP1 and PP1."
-                )
+                raise ValueError("310P QSA requires FP16, TP >= 2, DP1 and PP1.")
+            if OPTIMIZED and (
+                tp != 2 or vllm_config.scheduler_config.max_num_seqs != 1
+                or vllm_config.model_config.max_model_len > 262145
+            ):
+                raise ValueError("Use QWEN4_PATH=generic for custom scheduling or TP other than two.")
             from vllm.config.compilation import CUDAGraphMode
 
             compilation = vllm_config.compilation_config
             graph_decode = (
                 compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and vllm_config.scheduler_config.max_num_seqs <= (4 if speculative is None else 2)
                 and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
@@ -1238,8 +1229,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             ):
                 raise ValueError(
                     "310P Qwen4 requires local KV without prefix cache. "
-                    "Use FULL_DECODE_ONLY with up to four requests without MTP, "
-                    "or up to two requests with one MTP draft."
+                    "Use eager or FULL_DECODE_ONLY and at most one MTP draft."
                 )
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)

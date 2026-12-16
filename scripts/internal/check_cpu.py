@@ -21,7 +21,8 @@ def helpers(path, *names):
     import ast
     source = Path(__file__).resolve().parents[2] / "vllm_ascend/_310p" / path
     module = ast.parse(source.read_text())
-    module.body = [f for f in module.body if isinstance(f, ast.FunctionDef) and f.name in names]
+    functions = [*module.body, *(f for c in module.body if isinstance(c, ast.ClassDef) for f in c.body)]
+    module.body = [f for f in functions if isinstance(f, ast.FunctionDef) and f.name in names]
     scope = {"torch": torch}
     exec(compile(module, str(source), "exec"), scope)
     return scope
@@ -142,6 +143,27 @@ class PrecisionTest(unittest.TestCase):
                 torch.testing.assert_close(torch.cat(outputs, 2), torch.cat(rows, 1), atol=0, rtol=0)
                 torch.testing.assert_close(torch.cat(states, 1), expected, atol=0, rtol=0)
 
+    def test_packed_gdn_tails(self):
+        # Total length is aligned, but two independent sequences have tails.
+        run = helpers("attention/gdn_310.py", "_bounded_prefill")["_bounded_prefill"]
+        inputs = self.gdn_inputs(128, 4)
+        initial = torch.arange(4).half()[:, None, None, None].expand(4, 4, 128, 128).clone()
+        inputs.update(cu_seqlens=torch.tensor([0, 63, 63, 64, 128]), initial_state=initial.clone())
+
+        def chunk(**part):
+            self.assertEqual(part["cu_seqlens"].tolist(), [0, 64])
+            return part["v"], part["initial_state"] + 64
+
+        def step(q, k, v, g, beta, state, **kwargs):
+            state[1].add_(1)
+            return v
+
+        with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: False), create=True):
+            y, states = run(chunk, step, **inputs)
+        torch.testing.assert_close(y, inputs["v"])
+        torch.testing.assert_close(states, initial + torch.tensor([63, 0, 1, 64]).half()[:, None, None, None])
+        torch.testing.assert_close(inputs["initial_state"], initial)
+
     def test_gdn_tail_fallback(self):
         from unittest.mock import Mock
 
@@ -198,6 +220,17 @@ class QSATest(unittest.TestCase):
                 wide = torch.cat(prefill.shared_groups(n, select, width=128))
                 torch.testing.assert_close(wide, result)
             torch.testing.assert_close(result[:, 0], torch.arange(n, dtype=torch.int32))
+
+    def test_generic_prefill_skips_tp2_kernels(self):
+        tile = NS(ndim=5, dtype=torch.float32, device=NS(type="npu"),
+                  is_contiguous=lambda: True, data_ptr=lambda: 32)
+        for n in (1024, 3840, 4096):
+            tile.shape = (1, 16, n // 64, 64, 64)
+            for mode in ("p96", "p96-base", "p101", "generic", "eager"):
+                with patch.dict(os.environ, QWEN4_PREFILL=mode), prefill.target_scope():
+                    tuned = mode in ("p96", "p96-base", "p101")
+                    self.assertEqual(bool(prefill.wy_eligible(tile)), tuned)
+                    self.assertEqual(prefill.tile_mode(4096, 4096+n, 0, n) is not None, tuned)
 
     def test_aligned_prefill(self):
         for mode in ("p96-base", "p96", "p101"):
@@ -345,6 +378,100 @@ class QSATest(unittest.TestCase):
         for tp in (2, 4, 8, 16):
             with self.subTest(tp=tp):
                 self._paged_chunk_equivalence(qsa_fallback, 16 // tp, replay=True)
+
+    def test_generic_dispatch(self):
+        name = "_install_pc_eager_cudagraph_dispatch"
+        env = helpers("worker/v2/model_runner.py", name)
+        env.update(OPTIMIZED=False, BatchExecutionDescriptor=NS, CUDAGraphMode=NS(NONE="eager"))
+        manager = NS(dispatch=lambda *a, **kw: NS(cg_mode="graph"))
+        runner = NS(cudagraph_manager=manager, _force_eager_pc_batch=False, _force_eager_spec_batch=False)
+        env[name](runner)
+        # Identical token counts, different request boundaries.
+        self.assertEqual(manager.dispatch(1, 2, 2, 0).cg_mode, "graph")
+        self.assertEqual(manager.dispatch(2, 2, 1, 0).cg_mode, "eager")
+        self.assertEqual(manager.dispatch(4, 8, 2, 0).cg_mode, "eager")
+        runner._force_eager_spec_batch = True
+        self.assertEqual(manager.dispatch(1, 2, 2, 0).cg_mode, "eager")
+
+    def test_packed_ple_history(self):
+        ids = helpers("models/qwen4_exp/ple.py", "ple_ngram_ids")["ple_ngram_ids"]
+        history = torch.tensor([[7, 8], [9, 0], [11, 12]])
+        tokens = torch.tensor([1, 2, 3, 4, 0, 6])
+        starts = torch.tensor([0, 2, 3, 6])
+        params = (torch.tensor([1, 3, 5]), torch.tensor([71, 83]), torch.tensor([0, 71]), 0, 1)
+        actual = ids(tokens, starts, history, *params)
+        expected = [ids(tokens[a:b], torch.tensor([0, b-a]), history[i:i+1], *params)
+                    for i, (a, b) in enumerate(zip(starts[:-1], starts[1:]))]
+        torch.testing.assert_close(actual, torch.cat(expected))
+
+    def test_packed_qsa_isolation(self):
+        """Compare independent requests with a mixed batch whose order changes."""
+        from qwen4_exp import qsa_fallback as qsa
+        torch.manual_seed(310)
+        n, dim = 321, 8
+        q = torch.randn(2, n, 2, dim)
+        k, v, h = torch.rand(3, 2, n, 1, dim)
+        # Pages of the two sequences are interleaved in physical memory.
+        pages = torch.arange(82).reshape(41, 2).T
+        compressed = torch.arange(42).reshape(21, 2).T.flip(1)
+
+        def execute(schedule):
+            cache = torch.zeros(2, 82, 8, 1, dim).unbind()
+            raw = NS(key_cache=torch.zeros(2, 4, 1, dim), rope_position_cache=None)
+            groups = NS(kv_cache=torch.zeros(42, 4, 1, dim))
+            idx = NS(compress_ratio=4, index_head_dim=dim, raw_key_cache=raw, compressed_key_cache=groups,
+                     project_qk=lambda x, p: (x, x), normalize_compressed_keys=lambda x, p: x)
+            results = torch.empty_like(q)
+            for parts in schedule:
+                order = [i for i, _, _ in parts]
+                starts = [0]
+                for _, a, b in parts:
+                    starts.append(starts[-1] + b - a)
+                p = torch.cat([torch.arange(a, b) for _, a, b in parts])
+                who = torch.cat([torch.full((b-a,), i) for i, a, b in parts])
+                main = NS(block_table=pages[order], slot_mapping=pages[who, p//8]*8+p%8)
+                side = NS(num_actual_tokens=len(p), logical_positions=p, query_start_loc=torch.tensor(starts),
+                          block_table=torch.tensor(order)[:, None], slot_mapping=who*4+p%4)
+                y = torch.empty_like(q[who, p])
+                qsa.sparse_paged_qsa(idx, h[who,p], p, q[who,p], k[who,p], v[who,p], cache, y,
+                                     main, side, NS(block_table=compressed[order]), dim**-0.5, 8)
+                results[who,p] = y
+            return results, *cache, raw.key_cache, groups.kv_cache
+
+        isolated = execute([[(0, 0, n)], [(1, 0, n)]])
+        mixed = execute([[(0, 0, 319), (1, 0, 3)], [(1, 3, n), (0, 319, n)]])
+        for expected, actual in zip(isolated, mixed):
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    def test_generic_long_last_group(self):
+        """Exercise the 256K boundary and a partial final group on CPU."""
+        from qwen4_exp import qsa_fallback as qsa
+        for length in (9217, 262144, 262145):
+            with self.subTest(length=length):
+                count = (length + 3) // 4
+                slots = torch.empty(count, dtype=torch.long)
+                # Deliberately no extra page for an incomplete group.
+                table = torch.arange((length // 4 + 127) // 128)
+                qsa.refresh_rows(slots, torch.arange(count), table, 128, torch.tensor([length // 4 - 1]))
+                self.assertEqual(slots[-1].item(), length // 4 - 1)
+                groups = torch.arange(table.numel()*128).float().view(-1, 128, 1, 1)
+                selected, valid = qsa._selected_tokens(torch.ones(1, 1, 1), groups, table,
+                                                       torch.tensor([length-1]), 4, 2048)
+                self.assertEqual(sorted(selected[valid].tolist()), list(range(length//4*4-2048, length)))
+                # Exercise the replay implementation at the true logical length.
+                # Use one-dimensional heads and identity positions to limit CPU RAM.
+                rows = torch.arange(length)
+                groups = NS(kv_cache=groups)
+                raw = NS(key_cache=torch.zeros(1, 4, 1, 1), rope_position_cache=None)
+                idx = NS(compress_ratio=4, raw_key_cache=raw, compressed_key_cache=groups,
+                         project_qk=lambda h, p: (h, h), normalize_compressed_keys=lambda x, p: x)
+                pos = rows[-1:]
+                inputs = (pos, torch.tensor([0]), pos, rows, slots)
+                cache = (torch.zeros(1, length, 1, 1), torch.ones(1, length, 1, 1))
+                q = torch.ones(1, 1, 1)
+                out = torch.empty_like(q)
+                qsa.graph_sparse_paged_qsa(idx, q, pos, q, q, q, cache, out, inputs, 1.0, 2048)
+                torch.testing.assert_close(out, q)
 
     def _paged_chunk_equivalence(self, implementation, heads, replay=False):
         torch.manual_seed(17)

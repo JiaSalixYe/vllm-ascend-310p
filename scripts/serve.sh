@@ -9,13 +9,22 @@ if ! [[ $tp =~ ^[1-9][0-9]*$ && $tp != 1 ]]; then
   echo "QWEN4_TP must be an integer of at least 2" >&2
   exit 2
 fi
+# The tuned TP2 kernels require their original cache geometry. An explicit
+# scheduling override selects the paged path unless the caller pins a path.
 path=${QWEN4_PATH-auto}
-if [[ $path == auto ]]; then
-  if [[ $tp == 2 ]]; then path=tp2; else path=generic; fi
+custom=false
+if [[ -v QWEN4_MAX_MODEL_LEN || -v QWEN4_MAX_NUM_BATCHED_TOKENS ||
+      -v QWEN4_MAX_NUM_SEQS || -v QWEN4_NUM_GPU_BLOCKS ]]; then
+  custom=true
 fi
+if [[ $path == auto ]]; then
+  if [[ $tp == 2 && $custom == false ]]; then path=tp2; else path=generic; fi
+fi
+seqs=${QWEN4_MAX_NUM_SEQS-1}
 mode=${QWEN4_MODE-graph-mtp}
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
+  [[ $custom == false ]] || { echo "Unset the scheduling overrides or use QWEN4_PATH=generic" >&2; exit 2; }
   [[ $mode == graph-mtp ]] || { echo "Use QWEN4_PATH=generic to change the decode mode" >&2; exit 2; }
   prefill=${QWEN4_PREFILL-p96}
   case "$prefill" in
@@ -35,7 +44,24 @@ elif [[ $path == generic ]]; then
   esac
   memory=${QWEN4_HOST_MEMORY_GIB-18}
   [[ $memory =~ ^[1-9][0-9]*$ ]] || { echo "Invalid QWEN4_HOST_MEMORY_GIB" >&2; exit 2; }
-  profile=(--num-gpu-blocks-override 64 --max-model-len 9216 --max-num-batched-tokens 256)
+  length=${QWEN4_MAX_MODEL_LEN-9216}
+  batch=${QWEN4_MAX_NUM_BATCHED_TOKENS-256}
+  # Let vLLM size the cache from available memory for custom workloads.
+  blocks=${QWEN4_NUM_GPU_BLOCKS-auto}
+  if [[ $custom == false ]]; then blocks=64; fi
+  # Positions, scheduler counts and page IDs use signed int32 buffers.
+  positive_int32() {
+    [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 2147483647 ))
+  }
+  for value in "$length" "$batch" "$seqs"; do
+    positive_int32 "$value" || { echo "Expected a positive decimal token or sequence count" >&2; exit 2; }
+  done
+  (( batch >= seqs )) || { echo "QWEN4_MAX_NUM_BATCHED_TOKENS must cover QWEN4_MAX_NUM_SEQS" >&2; exit 2; }
+  profile=(--max-model-len "$length" --max-num-batched-tokens "$batch")
+  if [[ $blocks != auto ]]; then
+    positive_int32 "$blocks" || { echo "Expected QWEN4_NUM_GPU_BLOCKS=auto or a positive integer" >&2; exit 2; }
+    profile+=(--num-gpu-blocks-override "$blocks")
+  fi
   case "$mode" in
     graph-mtp|eager-mtp)
       profile+=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
@@ -43,7 +69,9 @@ elif [[ $path == generic ]]; then
     graph|eager) width=1 ;;
     *) echo "QWEN4_MODE must be graph-mtp, graph, eager-mtp or eager" >&2; exit 2 ;;
   esac
+  (( batch >= width && length >= width )) || { echo "MTP K=1 requires room for two tokens" >&2; exit 2; }
   if [[ $mode == graph* ]]; then
+    # Capture a single request. Larger live batches run eager with per-request tables.
     profile+=(--compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[$width]}")
   else
     profile+=(--enforce-eager)
@@ -73,7 +101,9 @@ if [[ $prefill == p101 ]]; then
   (cd "$out" && sha256sum --strict --quiet -c "$configs/moe.sha256") ||
     { echo "P101 requires a build with CANN_OPS_TRANSFORMER. See docs/deployment.md" >&2; exit 1; }
 fi
-python3 scripts/internal/weights.py "$model" --size-only --tp "$tp"
+checks=(--size-only --tp "$tp")
+if [[ $path == generic ]]; then checks+=(--max-model-len "$length"); fi
+python3 scripts/internal/weights.py "$model" "${checks[@]}"
 # Generate indices only after validating the degree against the pinned model.
 devices=${QWEN4_DEVICES-$(seq -s, 0 "$((tp - 1))")}
 if ! [[ $devices =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] ||
@@ -83,7 +113,7 @@ if ! [[ $devices =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] ||
   exit 2
 fi
 if [[ $path == generic ]]; then
-  echo "Experimental generic TP$tp: $mode, 9216 tokens. Check host RAM, idle devices and HCCL connectivity." >&2
+  echo "Experimental generic TP$tp: $mode, length=$length, batch=$batch, sequences=$seqs, blocks=$blocks. Check host RAM, idle devices and HCCL connectivity." >&2
 fi
 mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$configs/moe.sha256:/qwen4-moe.sha256:ro"
         -v "$model:/models:ro" -v "$out/hc:/hc:ro"
@@ -120,7 +150,7 @@ params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${m
 if [[ $path == tp2 ]]; then params+=(-e P29_BATCH=1); fi
 args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
       "${profile[@]}"
-      --no-async-scheduling --max-num-seqs 1 --gpu-memory-utilization 0.92 --served-model-name qwen4
+      --no-async-scheduling --max-num-seqs "$seqs" --gpu-memory-utilization 0.92 --served-model-name qwen4
       --trust-remote-code --quantization ascend --language-model-only --no-enable-prefix-caching
       --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}')
 if [[ ${2:-} == --check ]]; then

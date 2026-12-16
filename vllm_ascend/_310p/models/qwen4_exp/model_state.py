@@ -32,14 +32,17 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         max_len = vllm_config.model_config.max_model_len
         self._graph_long_qsa = None
         if max_len > budget and not OPTIMIZED:
-            if max_requests != 1 or capacity not in (1, 2) or max_len % 4 or budget != 2048:
-                raise ValueError("Generic QSA graph expects one sequence and aligned K=0/1 geometry")
+            if self._graph_query_len not in (1, 2) or budget != 2048:
+                raise ValueError("Generic QSA graph expects K=0/1 and a 2048-token indexer budget")
+            # Only single-request decode is replayed, even when the scheduler
+            # admits more sequences. Include the final incomplete group.
+            width = self._graph_query_len
             self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
-            self._graph_group_columns = torch.arange(max_len // 4, device=device, dtype=torch.long)
+            self._graph_group_columns = torch.arange((max_len + 3) // 4, device=device, dtype=torch.long)
             self._graph_long_qsa = (
-                torch.zeros(capacity, device=device, dtype=torch.long),
+                torch.zeros(width, device=device, dtype=torch.long),
                 torch.zeros(1, device=device, dtype=torch.long),
-                torch.zeros(capacity, device=device, dtype=torch.long),
+                torch.zeros(width, device=device, dtype=torch.long),
                 torch.zeros_like(self._graph_main_columns),
                 torch.zeros_like(self._graph_group_columns),
             )
@@ -186,8 +189,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 from .qsa_fallback import refresh_rows
 
                 refresh_rows(kv_rows, self._graph_main_columns, main.block_table[0], page, pos[-1:])
+                # Only completed groups own a slot, including near a page boundary.
+                last_group = ((pos[-1:] + 1) // 4 - 1).clamp_min(0)
                 refresh_rows(group_rows, self._graph_group_columns, compressed.block_table[0],
-                             group_page, pos[-1:] // 4)
+                             group_page, last_group)
                 if not self._generic_replayed:
                     print("QWEN4_GENERIC_REPLAY", tokens, page, group_page, flush=True)
                     self._generic_replayed = True

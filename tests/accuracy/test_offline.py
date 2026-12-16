@@ -195,6 +195,43 @@ class Framework(unittest.TestCase):
         a["rows"][2] = row(SHORT[0], 2)
         self.assertEqual(evaluate(a, 0), ["after multi-256k: first token divergence at 1"])
 
+    def test_concurrent(self):
+        from threading import Event
+
+        service_busy = Event()
+        sampled = Event()
+
+        def fake_case(case, *, barrier=None):
+            if barrier is not None:
+                barrier.wait(timeout=3)
+                service_busy.set()
+                self.assertTrue(sampled.wait(3))
+            return row(case)
+
+        def gauge():
+            if not service_busy.is_set():
+                return 0
+            sampled.set()
+            return 4
+
+        data = report("concurrent")
+        data["rows"].clear()
+        with patch.object(runner, "running_requests", side_effect=gauge), patch.object(
+                runner, "run_case", side_effect=fake_case):
+            runner.run_concurrent(cases("concurrent"), data)
+        self.assertFalse(evaluate(data, 0))
+        data["peak_running"] = 3
+        self.assertIn("expected 4 requests running together, observed 3", evaluate(data, 0))
+        data["rows"][6] = row(cases("concurrent")[6], 2)
+        self.assertIn("copy-1: serial and concurrent token IDs differ", evaluate(data, 0))
+
+    def test_long256(self):
+        data = report("long256")
+        self.assertEqual(data["rows"][3]["input"], 261888)
+        self.assertFalse(evaluate(data, 0))
+        data["rows"][-1] = row(SHORT[0], 2)
+        self.assertEqual(evaluate(data, 0), ["after multi-256k: first token divergence at 1"])
+
     def test_parallel(self):
         plan = cases("parallel")
         self.assertEqual(plan[0], plan[-1])

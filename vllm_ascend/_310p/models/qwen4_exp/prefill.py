@@ -13,7 +13,9 @@ _controls = {}
 @contextmanager
 def target_scope():
     mode = os.environ.get("QWEN4_PREFILL", "p96")
-    token = _target.set((mode, {}))
+    # A generic TP2 batch can have the same shape as a tuned WY tile,
+    # but the generic worker deliberately does not install the HC kernels.
+    token = _target.set((mode, {}) if mode in ("p96", "p96-base", "p101") else None)
     try:
         yield
     finally:
