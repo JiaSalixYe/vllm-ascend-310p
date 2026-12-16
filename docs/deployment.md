@@ -1,6 +1,6 @@
 # 在昇腾 310P 上部署 Qwen4-35B-A3B W8A8
 
-本指南适用于 `demo-qwen4-35b-a3b-w8a8` 分支。Docker 服务一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
+本指南适用于 `demo-qwen4-35b-a3b-w8a8` 分支。Docker 服务默认一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
 
 [1 环境](#版本和容量) · [2 代码](#获取代码) · [3 镜像](#获取基础镜像) · [4 权重](#下载模型) · [5 准备](#编译与离线检查) · [6 启动](#启动服务) · [7 验收](#验证接口与停止)
 
@@ -8,7 +8,7 @@
 
 | 你的环境 | 准备前的选择 |
 |---|---|
-| x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。本次性能数据来自这一配置 |
+| x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。另有[通用路径实测配置](#generic-tp2-test) |
 | 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，另外准备固定版上游源码。支持 MTP K=1 |
 | [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。已做模拟检查，尚未验证 ARM 实机 |
 | [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
@@ -101,7 +101,7 @@ docker pull "$IMAGE" && ./scripts/prepare.sh --image-only
 
 本次直接从 Quay 获取的 amd64 镜像使用 Ubuntu 22.04.5、CANN Toolkit 9.3.0.P031 和 vLLM-Ascend 0.34.0rc2.dev165+g7e13ee90c。Python、torch、torch-npu、transformers 和 vLLM 版本同上表。仅提供基础内核，P101 仍需默认镜像。已有旧构建的用户升级后须重新准备，两个版本各自使用完整校验清单。
 
-**验证范围**　当前版本在 x86-64 上通过了离线构建、21 项 CPU 测试及 TP2、TP4、TP8、TP16 预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
+**验证范围**　x86-64 已完成离线构建。本次可配置调度改动通过了 27 项 CPU 测试及 TP2、TP4、TP8、TP16 预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
 
 1. 在下方命令中按摘要获取镜像。另行下载 [7cb14fdba 源码归档](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz)，按实际位置修改 `ARCHIVE`。若已有该提交的干净源码，可跳过解压，直接将 `VLLM_ASCEND_SRC` 指向包含 `vllm_ascend/` 的仓库根目录。
 2. 在仓库根目录运行以下命令。已离线导入对应摘要时跳过 `docker pull`。
@@ -183,7 +183,7 @@ du -sh "$MODEL_DIR"
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-**通过标准**　看到 `Verified shard 21/21`、21 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
+**通过标准**　看到 `Verified shard 21/21`、27 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
 ### 部署原理
 
@@ -230,9 +230,67 @@ scripts/serve.sh "$MODEL_DIR"
 | 模式 | QWEN4_TP | 执行方式 | 验证范围 |
 |---|---|---|---|
 | 双芯优化 | 2 | 图回放、MTP K=1、紧凑状态页 | 默认镜像已完成双芯性能对照 |
-| 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页、9,216 tokens 总长度、256 tokens 分块 | release 在 GDN 修复前做过强制通用 TP2 回归。四芯及以上仅做离线预检 |
+| 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页，长度、分块和并发[可配置](#scheduling) | 默认镜像强制通用 TP2 已分别跑通 256K 和四并发。四芯及以上仅做离线预检 |
 
-默认 `QWEN4_PATH=auto`。TP2 自动使用专用优化，TP 大于 2 走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径使用原生草稿输出层，草稿模型保持 eager，只有目标模型在解码时回放图。
+默认 `QWEN4_PATH=auto`。TP2 不改调度参数时使用专用优化。TP 大于 2 或显式设置下方任一调度参数时，自动走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径使用原生草稿输出层，草稿模型保持 eager，只有目标模型在解码时回放图。
+
+<a id="scheduling"></a>
+#### 自定义上下文、Prefill 和并发
+
+只设置要改的项即可。下表给出通用路径的默认值。TP2 专用优化仍保留 256K 总预算、4,096 分块、单序列和 240 块缓存。显式指定 `QWEN4_PATH=tp2` 与自定义参数冲突时，脚本会报错并退出。
+
+| 环境变量 | 默认值 | 含义 |
+|---|---:|---|
+| `QWEN4_MAX_MODEL_LEN` | 9216 | 每条请求的输入和输出总长度，对应 `--max-model-len` |
+| `QWEN4_MAX_NUM_BATCHED_TOKENS` | 256 | 每轮调度的总 token 预算，影响 Prefill 分块。至少覆盖并发序列数 |
+| `QWEN4_MAX_NUM_SEQS` | 1 | 每轮最多调度的序列数，实际并发还取决于剩余显存和各请求长度 |
+| `QWEN4_NUM_GPU_BLOCKS` | 原配置 64，自定义时 `auto` | 默认保留原有缓存布局。改动上述任一项后由 vLLM 按显存估算缓存，也可以指定正整数块数 |
+
+例如在四芯上设置 32K 上下文、每轮 1,024 tokens、最多四条序列。在同一终端执行，已有镜像和权重时先按上文完成准备。
+
+```bash
+unset QWEN4_PATH QWEN4_PREFILL QWEN4_DEVICES QWEN4_NUM_GPU_BLOCKS QWEN4_MODE
+export QWEN4_TP=4
+export QWEN4_MAX_MODEL_LEN=32768
+export QWEN4_MAX_NUM_BATCHED_TOKENS=1024
+export QWEN4_MAX_NUM_SEQS=4
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+确认设备空闲、资源充足后，单独执行 `./scripts/serve.sh "$MODEL_DIR"`。想单独试 256K，可在新终端设置好镜像和模型目录后执行下方预检。这里用 TP8 举例。
+
+```bash
+QWEN4_TP=8 QWEN4_MAX_MODEL_LEN=262144 QWEN4_MAX_NUM_BATCHED_TOKENS=4096 \
+  ./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+`--check` 只检查本地配置和文件。实际可用长度由启动时的缓存容量决定。自动估算不足时可先降低长度或并发。手动指定块数会覆盖 vLLM 的显存估算，过大可能导致 OOM。
+
+<a id="generic-tp2-test"></a>
+#### 双芯通用路径实测配置
+
+以下参数对应[256K 检索及四并发实测](performance.md)。在默认镜像下完成准备后，在同一终端运行。240 块为本次双芯实测值，换机器建议先用 `auto` 查看可用容量。这里的最大长度包含额外 1 个调度位置。
+
+```bash
+unset QWEN4_PREFILL QWEN4_DEVICES
+export QWEN4_IMAGE=main QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp
+export QWEN4_MAX_MODEL_LEN=262145 QWEN4_MAX_NUM_BATCHED_TOKENS=1024
+export QWEN4_MAX_NUM_SEQS=4 QWEN4_NUM_GPU_BLOCKS=240 QWEN4_HOST_MEMORY_GIB=16
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+检查通过且两芯空闲后用 `./scripts/serve.sh "$MODEL_DIR"` 启动。另开终端按[精度测试说明](../tests/accuracy/README.md#分别验证并发与长上下文)分别执行 `concurrent` 和 `long256`。通用路径的 256K 请求本次耗时约 50 分钟。
+
+重置为双芯专用默认值时，先停止服务，在原终端执行以下命令。保留所选镜像。
+
+```bash
+unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES
+unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_NUM_GPU_BLOCKS QWEN4_HOST_MEMORY_GIB
+```
+
+#### 解码模式
+
+图模式下，单条请求的解码可回放 ACLGraph。同一批次有多条请求时自动用 eager 按各请求的页表计算。是否启用 MTP 仍由下表决定。
 
 | 通用路径 QWEN4_MODE | 目标模型 Decode | MTP | 图捕获行数 |
 |---|---|---|---|
@@ -253,11 +311,11 @@ QWEN4_TP=2 QWEN4_PATH=generic scripts/serve.sh "$MODEL_DIR" --check
 QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"
 ```
 
-`QWEN4_PREFILL` 用于专用 TP2 的 P96、P96-base 或 P101。通用模式请保持该变量未设置。兼容旧命令中的 `QWEN4_PREFILL=eager`，它要求通用模式同时关闭图和 MTP。若要恢复双芯专用配置，停止服务后执行 `unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES`，再用默认命令启动。
+`QWEN4_PREFILL` 用于专用 TP2 的 P96、P96-base 或 P101。通用模式请保持该变量未设置。兼容旧命令中的 `QWEN4_PREFILL=eager`，它要求通用模式同时关闭图和 MTP。恢复双芯专用配置见下方重置命令。
 
 [启动前检查](../scripts/internal/weights.py)按已校验的模型配置判断能否分片。当前模型有 16 个注意力头，要求能被 TP 整除。2 个 KV 头可按组复制，GDN 的 16 个键头、32 个值头及专家层宽度也要能整分。所以 TP8 每芯分到 2 个查询头，TP16 每芯 1 个。TP3、TP6 和 TP32 等配置会被拒绝。其他并行方式如 PP 或 DP 不在此脚本的范围内。
 
-以下以 TP8 为例。先取消此前设置的 TP2 专用 Prefill 模式。两芯主机也可运行 `--check`，它不测试设备可见性、PCIe 拓扑、HCCL 通信、内存容量或整模精度。
+以下以 TP8 为例。先按上方命令重置此前导出的调度变量。两芯主机也可运行 `--check`，它不测试设备可见性、PCIe 拓扑、HCCL 通信、内存容量或整模精度。
 
 ```bash
 unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH

@@ -36,11 +36,13 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 在另一个终端从仓库根目录执行 `python3 scripts/smoke.py`，预期显示 `OK: qwen4 answered 42`。服务监听 `http://127.0.0.1:8000`。参见 [API 示例与停止步骤](docs/deployment.md#验证接口与停止)。
 
-升级后重新执行准备步骤。通用路径的输入和输出合计上限为 9,216 tokens。可选的 [P101](docs/deployment.md#选择运行模式) 仅适用于默认镜像的专用 TP2，需要额外的 CANN 源码。
+升级后重新执行准备步骤。通用路径默认每条请求 9,216 tokens、每轮调度 256 tokens、单序列。[上下文、Prefill 分块和并发数](docs/deployment.md#scheduling)均可配置。多请求合批时自动使用 eager。可选的 [P101](docs/deployment.md#选择运行模式) 仅适用于默认镜像的专用 TP2，需要额外的 CANN 源码。
 
 ### 实测与限制
 
-默认镜像专用 TP2，输入 16,128、输出 128 tokens，三次中位数为首包 11.924 秒、折算 Prefill 1,352.56 tokens/s、Decode 33.974 tokens/s。相对上一公开版，吞吐分别下降 0.25% 和 0.18%。两档负载共 1,920 个输出 Token ID 逐一相同。[查看受测版本、完整对照和精度记录](docs/performance.md)。
+[45739bf89](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/45739bf892c5b35430fd98adebcd1b6a65257b9f) 在一张 Atlas 300I Duo 上使用默认镜像，强制走[通用 TP2](docs/deployment.md#generic-tp2-test)。四条短请求并发运行，输出与串行逐 token 一致。另一次 256K 长文检索找对了三个校验码，耗时 49 分 56 秒。
+
+[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) 在默认镜像上使用专用 TP2，输入 16,128、输出 128 tokens，三次中位数为首包 11.924 秒、折算 Prefill 1,352.56 tokens/s、Decode 33.974 tokens/s。相对上一公开版，吞吐分别下降 0.25% 和 0.18%。两档负载共 1,920 个输出 Token ID 逐一相同。[查看受测版本、完整对照和精度记录](docs/performance.md)。
 
 建议问答使用聊天模板。8K 裸文本续写曾重复答案。主动停服时仍可能出现 `EngineDeadError`，请核对设备是否释放。
 

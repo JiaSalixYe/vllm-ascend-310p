@@ -11,8 +11,9 @@
 [versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 35 个 Python 适配文件、3 个修改过的 GDN 头文件、HC、Prefill 和可选的 MoE 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。默认配置的其余模块、算子构建模板与编译工具来自镜像。
 
 - 使用 [release 镜像](deployment.md#release)时，[release.py](../scripts/internal/release.py) 校验外部固定版本的 Python 和 YAML 文件，再合并镜像自带的扩展、算子与构建信息。启动时先只读挂载这个包，再覆盖适配文件和 GDN 内核。
-- [执行路径](../vllm_ascend/_310p/models/qwen4_exp/execution.py)统一决定是否使用 TP2 的专用 HC、紧凑状态页、QSA 和草稿输出层。默认 TP2 的图、MTP K=1 和 P96/P101 参数保持原样。
+- [执行路径](../vllm_ascend/_310p/models/qwen4_exp/execution.py)统一决定是否使用 TP2 的专用 HC、紧凑状态页、QSA 和草稿输出层。默认 TP2 的图、MTP K=1 和 P96/P101 参数保持原样。[自定义调度](deployment.md#scheduling)自动使用通用路径。
 - [通用多芯路径](deployment.md#multi-chip)使用普通状态页、Torch HC、原生草稿词表投影和[通用分页 QSA](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py)。[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)按实际页表更新图输入，保留缓存地址并屏蔽未来位置。K=1 时按因果顺序逐行写入和计算，草稿被拒绝后在下次验证覆盖相同位置。
+- [调度器](../vllm_ascend/_310p/worker/v2/model_runner.py)只对单请求解码使用通用图回放，多请求批次切换到 eager。QSA 根据每个请求的物理页表分别读写，GDN 也按请求边界分别计算尾块，避免把两条请求拼成一个完整块。
 
 升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
 

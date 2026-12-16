@@ -26,6 +26,8 @@ python3 -B -m tests.accuracy plan p40
 | basic | 算术、中文抽取、Python 表达式 | 严格短答案，不执行模型输出 |
 | parallel | 3 道基础题、255/256/257、2047/2048/2049、4097、8K 聊天检索、重复算术题 | 比较 TP2 专用与通用路径。边界题检查生成一致性，检索题检查整段答案和自然停止，最后一题比较首尾输出和概率 |
 | continuation | 原版 7,936 个输入 Token 的裸文本补全，最多生成 256 个 Token | 独立复现续写行为。检查整段答案和重复，保留失败退出码 |
+| concurrent | 算术题 → 串行复述四组不同的数字 → 同时复述相同四组数字 → 算术题 | 单引擎、独占服务，须从 `/metrics` 观察到四个运行中的请求。逐条比较输入哈希及输出 ID，首尾检查算术题概率 |
+| long256 | 短 A → 8K → 短 A → 256K → 短 A | 从中文长文的开头、中间和结尾找出三个校验码，核对短请求状态 |
 | boundary | 2048、4096、81920 前后以及 49152 输入 | 不同配置的首个分歧。单次运行只检查响应结构与重复，未验证开放式回答语义 |
 | retrieval | 4K、16K、32K、64K、128K、192K、256K 各做单针、三针和跨段加法 | 21 次请求。窗口包含 256 个输出预算，允许提前 EOS |
 | isolation | 短 A → 256K 三针 → 短 A → 128K 三针 → 短 A | 同一服务内比较三次 A，需独占服务且不重启，不能混入其他流量 |
@@ -33,7 +35,7 @@ python3 -B -m tests.accuracy plan p40
 
 ### 聊天问答与原始续写
 
-- `basic`、`parallel`、`retrieval` 和 `isolation` 中的问答都使用当前服务的单轮聊天模板，设置 `enable_thinking=False`。长题用 `/tokenize` 提取用户消息前后的模板 Token，填充气象记录时为它们留出位置。档案的绝对 Token 偏移、输入总长度和输出预算不变。模板缺失或消息边界无法唯一定位时直接报错。仍通过 `/v1/completions` 提交 Token ID，未添加换行停止词。边界题的开放式续写、`continuation` 和 `p40` 不加模板。
+- `basic`、`parallel`、`concurrent`、`long256`、`retrieval` 和 `isolation` 中的问答都使用当前服务的单轮聊天模板，设置 `enable_thinking=False`。长题用 `/tokenize` 提取用户消息前后的模板 Token，填充气象记录时为它们留出位置。档案的绝对 Token 偏移、输入总长度和输出预算不变。模板缺失或消息边界无法唯一定位时直接报错。仍通过 `/v1/completions` 提交 Token ID，未添加换行停止词。边界题的开放式续写、`continuation` 和 `p40` 不加模板。
 - 问答要求 `finish=stop`，并检查完整输出。去掉首尾空白后，`format_ok` 记录与标准字符串是否完全一致。`answer_ok` 对三个校验码允许中英文逗号、逗号两侧的空格或制表符。漏项、错序、额外解释、重复整行和数字内部空格均不通过。仅分隔符格式不同不会导致验收失败。开放式续写无标准答案，`format_ok=null`。
 - 需要复查历史过度生成时，在各自的 `parallel` 请求结束后、停服前另跑 `python3 -B -m tests.accuracy run continuation --profile D --allow-inference`，通用路径改用 `--profile generic`。这份报告单独比较。即使第一行正确，后续重复也会返回 1。只有历史 `p40` 验收沿用首行判分及完整输出哈希。
 
@@ -41,7 +43,7 @@ python3 -B -m tests.accuracy plan p40
 
 ## 有设备时手动运行
 
-仅在确认服务空闲、有测试授权和资源监控后使用。客户端只连本机 8000 端口，拒绝重定向且禁用代理。接口需要支持 `/tokenize`、`/v1/completions`、返回 token ID 和以 `token_id:N` 为键的 Top-5 logprobs。每次 HTTP 操作超时 1800 秒。长测可能占用双芯数十分钟。先用 basic 检查接口。
+仅在确认服务空闲、有测试授权和资源监控后使用。客户端只连本机 8000 端口，拒绝重定向且禁用代理。接口需要支持 `/tokenize`、`/v1/completions`、返回 token ID 和以 `token_id:N` 为键的 Top-5 logprobs。HTTP 请求超时默认为 1,800 秒，输入达到 128K 的生成请求为 5,000 秒。长测可能占用双芯数十分钟。先用 basic 检查接口。
 
 ```bash
 python3 -m tests.accuracy run basic --profile D --allow-inference
@@ -68,6 +70,15 @@ python3 -m tests.accuracy run basic --profile D --allow-inference
 2. 服务就绪后，在测试终端运行 `python3 -B -m tests.accuracy run parallel --profile D --allow-inference`。保存报告文件名。停止服务并确认两芯释放。
 3. 在相同条件下执行 `QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"`，再运行 `python3 -B -m tests.accuracy run parallel --profile generic --allow-inference`。确认日志中有 `QWEN4_GENERIC_MTP`、`QWEN4_GENERIC_REPLAY`、目标模型图回放以及非零草稿计数。停止服务并确认释放。
 4. 用下方命令对比两份报告。如有独立续写报告，另作一组比较。不要将边界样例中内容一致当成任务语义正确。
+
+## 分别验证并发与长上下文
+
+先在[启动时配置调度参数](../../docs/deployment.md#scheduling)。运行 `concurrent` 需要至少四条序列。四条请求同时发出后，客户端还会轮询引擎的 `vllm:num_requests_running` 指标，未观察到四条同时运行则不通过。`long256` 使用单条长请求，需容纳 261,888 个输入 token 和 256 个生成额度。两个套件可以分开运行。
+
+```bash
+python3 -B -m tests.accuracy run concurrent --profile generic --allow-inference
+python3 -B -m tests.accuracy run long256 --profile generic --allow-inference
+```
 
 ## 离线比较两份报告
 

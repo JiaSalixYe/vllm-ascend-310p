@@ -36,11 +36,13 @@ Preparation uses no NPU. After `Preparation passed`, confirm that all selected c
 
 From the repository root in a second terminal, run `python3 scripts/smoke.py` and expect `OK: qwen4 answered 42`. The service listens on `http://127.0.0.1:8000`. See the [API examples and shutdown steps](docs/deployment.md#验证接口与停止).
 
-Repeat preparation after upgrading. The generic path allows 9,216 tokens including output. Optional [P101 kernels](docs/deployment.md#选择运行模式) require dedicated TP2 on the default image and additional CANN sources.
+Repeat preparation after upgrading. The generic path defaults to 9,216 tokens per request, 256 tokens per scheduling step and one sequence. [Configure context, prefill and concurrency](docs/deployment.md#scheduling) with environment variables. Multi-request batches run in eager mode. Optional [P101 kernels](docs/deployment.md#选择运行模式) require dedicated TP2 on the default image and additional CANN sources.
 
 ### Measurements and limitations
 
-Dedicated TP2 on the default image, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the previous public revision. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
+[45739bf89](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/45739bf892c5b35430fd98adebcd1b6a65257b9f) on the default image passed two separate tests on one Atlas 300I Duo using [generic TP2](docs/deployment.md#generic-tp2-test). Four simultaneous short requests matched their serial outputs token for token. A single 256K retrieval request returned all three codes in 49 min 56 s.
+
+[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) on the default image, dedicated TP2, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the previous public revision. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
 
 Use the chat template for questions. An 8K raw completion repeated its answer. Shutdown can still log `EngineDeadError`. Check that the devices have been released.
 
