@@ -8,7 +8,11 @@
 
 ## 上游版本和增量文件
 
-[versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 34 个 Python 适配文件、3 个修改过的 GDN 头文件、HC、Prefill 和可选的 MoE 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。其余模块、算子构建模板与编译工具来自镜像。
+[versions.toml](../versions.toml) 固定两个上游提交和镜像摘要。仓库只保留 35 个 Python 适配文件、3 个修改过的 GDN 头文件、HC、Prefill 和可选的 MoE 实现、vLLM 补丁和部署所需的脚本与资料。Python 文件和 GDN 头文件沿用上游相对路径。默认配置的其余模块、算子构建模板与编译工具来自镜像。
+
+- 使用 [release 镜像](deployment.md#release)时，[release.py](../scripts/internal/release.py) 校验外部固定版本的 Python 和 YAML 文件，再合并镜像自带的扩展、算子与构建信息。启动时先只读挂载这个包，再覆盖适配文件和 GDN 内核。
+- [执行路径](../vllm_ascend/_310p/models/qwen4_exp/execution.py)统一决定是否使用 TP2 的专用 HC、紧凑状态页、QSA 和草稿输出层。默认 TP2 的图、MTP K=1 和 P96/P101 参数保持原样。
+- [通用多芯路径](deployment.md#multi-chip)使用普通状态页、Torch HC、原生草稿词表投影和[通用分页 QSA](../vllm_ascend/_310p/models/qwen4_exp/qsa_fallback.py)。[模型状态](../vllm_ascend/_310p/models/qwen4_exp/model_state.py)按实际页表更新图输入，保留缓存地址并屏蔽未来位置。K=1 时按因果顺序逐行写入和计算，草稿被拒绝后在下次验证覆盖相同位置。
 
 升级时先对照新旧上游检查覆盖文件，合并需要保留的上游改动，核对补丁上下文和镜像内构建目录。同步更新版本、构建脚本中的源文件校验值和产物清单。重新构建并验证 CPU 用例、双芯推理和性能后再发布。
 
@@ -24,7 +28,7 @@
 
 ## P96 共用的精度修复
 
-- [GDN](../vllm_ascend/_310p/attention/gdn_310.py) 对匹配布局的单请求 Prefill 保留完整 64 行 WY 块。尾部 1 到 63 行用独立状态槽按 Decode 顺序逐行更新 FP16 状态，减少相同前缀重算与增量生成的舍入差异。图捕获期间保留原路径。同步调度避免结束后多出验证行。
+- [GDN](../vllm_ascend/_310p/attention/gdn_310.py) 对匹配布局的单请求 Prefill 保留完整 64 行 WY 块。尾部 1 到 63 行用独立状态槽按 Decode 顺序逐行更新 FP16 状态，减少相同前缀重算与增量生成的舍入差异。状态形状按本地 V 头数校验，临时槽继承输入状态的形状。模型共 32 个 V 头，TP2、TP4、TP8 和 TP16 分别使用 16、8、4 和 2 个本地头。图捕获期间保留原路径。同步调度避免结束后多出验证行。
 - [MoE 路由](../vllm_ascend/_310p/fused_moe/grouped_topk_router.py) 对 256 专家、Top-8 的多行分数按 256 行补齐。先做 FP32 softmax，再转回 FP16 选出专家，裁去补行后归一化。单行和双行继续独立调用原算子。[模型补丁](../patches/qwen4-mtp.patch)让未对齐的 1,024 至 4,095 行 TP2 大块直接执行 forward，避免编译绕过路由修复。
 - 短输入共享专家标量门控在至多 128 行、宽 2,048、FP16 无偏置时以 FP32 累加再回写 FP16。保留 Eager 的图缓存初始化检查。
 - [草稿投影](../vllm_ascend/_310p/models/qwen4_exp/draft.py)仅对 K=1 单行草稿从每芯 INT8 词表取 32 个候选，用原 FP16 权重复排。候选召回没有普遍保证，目标模型仍做完整投影。

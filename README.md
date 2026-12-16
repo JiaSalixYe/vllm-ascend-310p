@@ -4,34 +4,45 @@
 
 Community-driven vLLM-Ascend enhancements for Ascend 310P, focusing on extended model support, performance optimization and practical deployment.
 
-This repository contains the 310P overlay. The pinned Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image digests and both Git revisions. No separate upstream checkout or installation is needed.
+This repository contains the 310P overlay. The default Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image digests and both Git revisions. The default image needs no upstream checkout. The [release image option](docs/deployment.md#release) also requires pinned vLLM-Ascend sources.
 
 ## Qwen4-35B-A3B W8A8 demo
 
-Run one text request at a time on two 310P3 chips in an Atlas 300I Duo. This branch uses TP2, MTP K=1 and private cache pages with prefix caching disabled.
+The default setup runs one text request at a time on two 310P3 chips in one Atlas 300I Duo. It uses ACLGraph for target-model decode and MTP K=1, with prefix caching disabled.
 
 [Docker setup and weights](docs/deployment.md) · [Performance and limitations](docs/performance.md) · [Source map](docs/architecture.md) · [Third-party notices](THIRD_PARTY_NOTICES.md)
 
+| Deployment | Selection | Validation |
+|---|---|---|
+| x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
+| [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
+| [ARM64](docs/deployment.md#主机架构) | Native image selected automatically. Rebuild on the target host. | Experimental. Architecture selection and checks were simulated. No ARM hardware run yet |
+| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation and supply pinned upstream sources | Build and preflight passed on x86-64. The two-chip inference regression predates the latest GDN fix |
+
 ### Quick start
 
-Obtain the pinned image and checkpoint as described in the [deployment guide](docs/deployment.md) (Chinese). From the repository root, run
+From the repository root on Linux, select your image and TP settings in the same shell you will use for startup. `./scripts/prepare.sh --image-ref` only prints the native image reference. Follow the [deployment guide](docs/deployment.md) to obtain the image, weights and any required sources, then run
 
 ```bash
 export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-Preparation uses no NPU. Only after `Preparation passed`, with both chips idle and enough free RAM, start the service separately.
+Preparation uses no NPU. After `Preparation passed`, confirm that all selected chips are idle and the host has enough free memory. Then start the service.
 
 ```bash
 ./scripts/serve.sh "$MODEL_DIR"
 ```
 
-From the repository root in a second terminal, run `python3 scripts/smoke.py` and expect `OK: qwen4 answered 42`. The service listens on `http://127.0.0.1:8000`. Try the [API examples](docs/deployment.md#验证接口与停止) or run `python3 scripts/benchmark.py` for a single-request measurement.
+From the repository root in a second terminal, run `python3 scripts/smoke.py` and expect `OK: qwen4 answered 42`. The service listens on `http://127.0.0.1:8000`. See the [API examples and shutdown steps](docs/deployment.md#验证接口与停止).
 
-Run preparation again after upgrading. **P96** is the default and includes GDN tail and MoE routing fixes. See [run modes](docs/deployment.md#选择运行模式) for the control and the optional P101 kernels. P101 requires additional CANN sources and has only been tested up to 64K in development.
+Repeat preparation after upgrading. The generic path allows 9,216 tokens including output. Optional [P101 kernels](docs/deployment.md#选择运行模式) require dedicated TP2 on the default image and additional CANN sources.
 
-**Validation**　All 34 numerical comparisons matched in the P96 development run. Strict answer scores were 4/14 with natural stopping and 14/14 with explicit numeric formatting. Shutdown errors remain unresolved. This packaged revision has only undergone [offline checks](docs/performance.md).
+### Measurements and limitations
+
+Dedicated TP2 on the default image, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the previous public revision. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
+
+Use the chat template for questions. An 8K raw completion repeated its answer. Shutdown can still log `EngineDeadError`. Check that the devices have been released.
 
 ### Acknowledgements
 

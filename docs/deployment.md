@@ -1,16 +1,25 @@
-# 在 Atlas 300I Duo 上部署 Qwen4-35B-A3B W8A8
+# 在昇腾 310P 上部署 Qwen4-35B-A3B W8A8
 
-本指南对应社区分支 `demo-qwen4-35b-a3b-w8a8` 的 Docker 候选版。使用一张双芯 310P3 卡，两芯共同处理一个文本请求。只验证指定的专家 W8A8 权重、FP16 计算和 TP2 配置。不要混用原始 FP16 权重、其他 4-bit 权重或其他架构的启动参数。
+本指南适用于 `demo-qwen4-35b-a3b-w8a8` 分支。Docker 服务一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
 
 [1 环境](#版本和容量) · [2 代码](#获取代码) · [3 镜像](#获取基础镜像) · [4 权重](#下载模型) · [5 准备](#编译与离线检查) · [6 启动](#启动服务) · [7 验收](#验证接口与停止)
 
-**先确认能拿到指定镜像，再下载约 79 GiB 权重。** 已有代码、镜像和模型的用户可从[准备步骤](#编译与离线检查)开始。首次双芯短请求在整理前的隔离容器内通过。当前版本的宿主端口转发仍需在目标机验收，详见[验证记录](performance.md)。
+**先确认镜像可用，再下载约 79 GiB 权重。** 已有镜像和权重的用户可以从[编译与离线检查](#编译与离线检查)开始。升级后请重新构建。
+
+| 你的环境 | 准备前的选择 |
+|---|---|
+| x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。本次性能数据来自这一配置 |
+| 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，另外准备固定版上游源码。支持 MTP K=1 |
+| [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。已做模拟检查，尚未验证 ARM 实机 |
+| [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
+
+架构、镜像、芯片数分别选择。ARM64 和多芯通用路径均为实验性适配。启动前先通过离线检查，启动后再从宿主机[验证接口](#验证接口与停止)。实测范围和已知限制见[验证记录](performance.md)。
 
 ## 版本和容量
 
 | 组件 | 复现环境 |
 |---|---|
-| 加速卡 | 一张 Atlas 300I Duo，2 × 310P3。实测 Device 0、1 的 Memory-Usage 总量分别为 44229、43741 MB。脚本固定使用这两个设备 |
+| 加速卡 | 一张 Atlas 300I Duo，2 × 310P3。实测 Device 0、1 的 Memory-Usage 总量分别为 44229、43741 MB。默认使用这两个设备 |
 | CPU 与系统 | AMD Ryzen 7 9700X，8 核 16 线程，x86_64，Ubuntu 22.04.5 LTS，内核 6.8.0-149-generic |
 | 宿主资源 | 系统可见约 30 GiB RAM。启动前建议至少 22 GiB 可用，优先使用 64 GiB 主机和本地 SSD。建议为镜像、权重和临时文件预留 150 GiB，离线归档另算 |
 | 驱动与固件 | 驱动和 npu-smi 26.1.1，固件 9.0.0.9.220 |
@@ -38,7 +47,7 @@ df -h .
 docker ps
 ```
 
-确认输出含 `x86_64`、Docker 服务端版本、`runc` 和 `ascend`。识别芯片时看 **Device** 列，两芯 Health 均应为 OK。检查 Docker 数据盘和模型目标盘各自余量。若设备映射不同，请先确认环境，不要照搬启动命令。
+确认主机为 Linux `x86_64` 或 `aarch64`，并检查 Docker 服务端版本、`runc` 和 `ascend`。识别芯片时看 **Device** 列，所选芯片的 Health 均应为 OK。检查 Docker 数据盘和模型目标盘各自余量。若设备映射不同，请先确认环境，不要照搬启动命令。
 
 ## 获取代码
 
@@ -54,31 +63,79 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ## 获取基础镜像
 
-从 [Quay](https://quay.io/repository/ascend/vllm-ascend?tab=tags) 按摘要拉取。下面的 RepoDigest 来自实测机器的 Docker 元数据，未重新从公网验证留存状态。浮动标签 `nightly-main-310p` 会更新，不能用它替代版本核验。
+两条路线任选其一。默认使用原镜像。原摘要不可用时，参见 [release 镜像](#release)。下载前请确认实际下载进程能直连源站和 CDN。Docker daemon 有独立的网络与代理设置，无法确认直连时请使用离线导入。
+
+### 主机架构
+
+`./scripts/prepare.sh --image-ref` 根据当前主机的 CPU 架构和 `QWEN4_IMAGE`，从 [versions.toml](../versions.toml) 读取原生子清单摘要。这里只打印引用，无需联网或启动 Docker。脚本接受对应架构的子清单或固定的多架构索引，实际镜像的系统和架构也必须匹配。请勿设置指向其他架构的 Docker 默认平台或复制另一架构的构建目录。
+
+| Linux 主机 | Docker 平台 | 验证范围 |
+|---|---|---|
+| x86_64 | linux/amd64 | 两种镜像已在本机断网构建、完成 CPU 测试和挂载预检。双芯推理结果见[验证记录](performance.md) |
+| aarch64 | linux/arm64 | 实验性。已核对两个固定索引中的 ARM64 子摘要，并模拟选镜像、CANN 库路径和原生扩展校验。尚未在 ARM 机器上拉取、构建或推理 |
+
+ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。用下方相同命令在目标主机上构建。release 的原生库与固定镜像内的文件逐项核对，Python 源码、310P 算子产物仍须通过固定哈希校验。若 ARM 镜像里的 Git 版本、编译工具链或算子字节不同，预检或构建会停止。请保留失败项及实际摘要，不要用本机产物覆盖仓库校验清单。
+
+### 默认镜像
+
+确认可直连 [Quay](https://quay.io/repository/ascend/vllm-ascend?tab=tags) 后按摘要拉取。历史镜像的公网留存状态未重新验证，浮动标签 `nightly-main-310p` 不能替代版本核验。
+
+```bash
+unset QWEN4_IMAGE
+IMAGE=$(./scripts/prepare.sh --image-ref) &&
+docker pull "$IMAGE" &&
+./scripts/prepare.sh --image-only
+```
+
+若子清单不可用，也可以在目标机使用固定的多架构索引。Docker 应按本机架构选择子镜像。若两种方式都失败，参见下方 release 或离线导入。
 
 ```bash
 IMAGE=quay.io/ascend/vllm-ascend@sha256:702a046d85ed440673618a066f8c4eb5b13d1d1ea5be586cb91d2b11e76106a2
-docker pull "$IMAGE" &&
-docker image inspect "$IMAGE" --format '{{.Id}} {{json .RepoDigests}}'
+docker pull "$IMAGE" && ./scripts/prepare.sh --image-only
 ```
 
-镜像仓库摘要对应多架构清单，实测 Docker 本地 ID 与它相同，其他存储后端可能不同。脚本优先按仓库摘要解析，也接受 [versions.toml](../versions.toml) 中固定的 amd64 子清单。若总清单不可用，可尝试拉取该子清单。
+<a id="release"></a>
+### 可选镜像 nightly-releases-v0.34.0-310p
+
+[versions.toml](../versions.toml) 同时固定了 amd64 和 arm64 子清单。对应多架构摘要为 `sha256:0216e7af76cf7fd85767178566040fcbfc678e1fafa9ff5d0ed74cc819604558`。标签可能漂移，建议直接使用下方子清单。实测 amd64 镜像自带 vLLM 与默认版本相同，但 vLLM-Ascend 为 [7e13ee90c](https://github.com/vllm-project/vllm-ascend/commit/7e13ee90cbde76a7da310b37c2291741dea387f2)，缺少当前适配依赖的 Python 模块，不能直接替换镜像名。
+
+本次直接从 Quay 获取的 amd64 镜像使用 Ubuntu 22.04.5、CANN Toolkit 9.3.0.P031 和 vLLM-Ascend 0.34.0rc2.dev165+g7e13ee90c。Python、torch、torch-npu、transformers 和 vLLM 版本同上表。仅提供基础内核，P101 仍需默认镜像。已有旧构建的用户升级后须重新准备，两个版本各自使用完整校验清单。
+
+**验证范围**　当前版本在 x86-64 上通过了离线构建、21 项 CPU 测试及 TP2、TP4、TP8、TP16 预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
+
+1. 在下方命令中按摘要获取镜像。另行下载 [7cb14fdba 源码归档](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz)，按实际位置修改 `ARCHIVE`。若已有该提交的干净源码，可跳过解压，直接将 `VLLM_ASCEND_SRC` 指向包含 `vllm_ascend/` 的仓库根目录。
+2. 在仓库根目录运行以下命令。已离线导入对应摘要时跳过 `docker pull`。
 
 ```bash
-docker pull quay.io/ascend/vllm-ascend@sha256:b44fddb6f4aa6ccd567cf82e7639e459cfe4ea5fa421d95bad1467b514d9dfd9
+export QWEN4_IMAGE=release
+unset CANN_OPS_TRANSFORMER
+IMAGE=$(./scripts/prepare.sh --image-ref) && docker pull "$IMAGE" &&
+./scripts/prepare.sh --image-only
 ```
+
+镜像检查通过后解压源码。目标目录应为空，避免混入旧版本的文件。
+
+```bash
+ARCHIVE="$HOME/Downloads/vllm-ascend-7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz"
+export VLLM_ASCEND_SRC="$PWD/build/vllm-ascend-7cb14fdba"
+mkdir -p "$VLLM_ASCEND_SRC" &&
+tar -xzf "$ARCHIVE" --strip-components=1 -C "$VLLM_ASCEND_SRC"
+```
+
+3. 继续下方权重和准备步骤。每次开新终端准备、检查或启动该版本，都需先 `export QWEN4_IMAGE=release`。只有构建时需要外部源码。脚本核对源码内容及合并后的运行包，保留 release 镜像的原生扩展和工具链。运行 `unset QWEN4_IMAGE VLLM_ASCEND_SRC` 恢复默认镜像，重新检查对应构建。
+
+### 离线导入
 
 **离线备选**　国内暂未确认相同摘要的公共镜像。可从有授权且保留实测镜像的机器导出，归档和校验表放在仓库外。不同存储后端导入时可能丢失摘要，导入后必须通过预检。
 
 ```bash
-# 源机器
-ID=sha256:702a046d85ed440673618a066f8c4eb5b13d1d1ea5be586cb91d2b11e76106a2
-docker image save -o ascend-310p.tar "$ID" &&
-sha256sum ascend-310p.tar > ascend-310p.tar.sha256
-# 将两个文件传至目标机器后执行
-sha256sum -c ascend-310p.tar.sha256 &&
-docker image load -i ascend-310p.tar
-
+# 在同架构的源机器上选好 main 或 release。若按索引拉取，改用实际 RepoDigest。
+IMAGE=$(./scripts/prepare.sh --image-ref) &&
+(cd "$HOME" && docker image save -o ascend-310p.tar "$IMAGE" &&
+ sha256sum ascend-310p.tar > ascend-310p.tar.sha256)
+# 将两个文件传至目标机器的主目录后执行
+(cd "$HOME" && sha256sum -c ascend-310p.tar.sha256 &&
+ docker image load -i ascend-310p.tar)
 ```
 
 **获取后必做**　回到仓库根目录，验证本地镜像和两份源码。
@@ -120,13 +177,13 @@ du -sh "$MODEL_DIR"
 
 ## 编译与离线检查
 
-已有模型时先设置 `MODEL_DIR`。完整准备只需要一条命令，不会启动 NPU 服务。
+先设置 `MODEL_DIR`、镜像和芯片数。使用 release 时确认 `QWEN4_IMAGE=release` 和上游源码路径。多芯示例见[通用路径](#multi-chip)。以下命令不会启动 NPU 服务。
 
 ```bash
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-**通过标准**　看到 `Verified shard 21/21`、17 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
+**通过标准**　看到 `Verified shard 21/21`、21 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
 ### 部署原理
 
@@ -135,23 +192,25 @@ du -sh "$MODEL_DIR"
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
 4. 手动启动时，Docker 将适配文件只读覆盖到镜像的上游路径。停止并删除临时容器后，基础镜像和宿主模型目录都保持原样。
 
-脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。只有校验全部通过才会切换 `build/qwen4-current`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
+脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
-启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。仅提供模型目录会启动双芯服务。
+启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。默认只提供模型目录会启动双芯服务。
 
-构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 34 个 Python 文件。构建输出按 [artifacts.sha256](../configs/artifacts.sha256) 核对 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
+构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 35 个 Python 文件。构建输出按[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)核对 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
 
 如需回归测试，可在构建后执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
 
 ## 启动服务
 
-确认本次准备成功，`npu-smi info` 中两芯无其他进程，主机可用内存充足，8000 端口空闲，没有同名容器。推理阶段会同时占用两芯。
+确认准备成功，`npu-smi info` 中所选芯片全部空闲，主机可用内存充足，8000 端口空闲，没有同名容器。以下命令使用当前终端的环境变量，未设置时默认运行专用 TP2。修改芯片数或设备顺序后，请先执行 `scripts/serve.sh "$MODEL_DIR" --check`，再单独启动。
 
 ```bash
 scripts/serve.sh "$MODEL_DIR"
 ```
 
 ### 选择运行模式
+
+本节的 Prefill 选项仅适用于专用 TP2。通用路径请跳到[多芯配置](#multi-chip)。
 
 升级后重新运行准备步骤。默认使用 `p96`，如曾导出环境变量，先执行 `unset QWEN4_PREFILL`。三种模式都使用同步调度、GDN 尾块修复、多行 MoE 路由修复和草稿 Top-32 复排。仅按贪心生成验证，建议 `temperature=0`。每芯需为草稿投影额外预留约 728 MiB 的 INT8 和 FP16 权重空间，以及量化参数和临时空间。旧的模式名会被拒绝。
 
@@ -161,9 +220,61 @@ scripts/serve.sh "$MODEL_DIR"
 | `p96-base` | 同修复的对照组，保留基本的分片选组、稀疏 QK/PV 和 WY 求解。可用同一份构建切换。 |
 | `p101` | 在 P96 上增加两个 W8A8 MoE 投影内核。需要下方的可选构建，原实验只覆盖到 64K。 |
 
-切换模式前停止已有服务，检查两芯空闲。对照组启动命令为 `QWEN4_PREFILL=p96-base scripts/serve.sh "$MODEL_DIR"`。复测后重启默认服务即可恢复。三种模式都没有在本次打包后重新上卡，详见[验证范围](performance.md)。
+切换模式前停止已有服务，检查两芯空闲。对照组启动命令为 `QWEN4_PREFILL=p96-base scripts/serve.sh "$MODEL_DIR"`。复测后重启默认服务即可恢复。本轮默认镜像只复测了 P96 的性能。对照结果见[验证记录](performance.md)。
 
-#### 可选的 P101 构建
+<a id="multi-chip"></a>
+### 通用多芯路径（实验性）
+
+`QWEN4_TP` 指定单机参与一次推理的芯片数。一张 Atlas 300I Duo 有两颗芯片。默认值为 2。只有两条执行路径，多芯共用同一份实现。详见[双芯一致性与已知限制](performance.md)。
+
+| 模式 | QWEN4_TP | 执行方式 | 验证范围 |
+|---|---|---|---|
+| 双芯优化 | 2 | 图回放、MTP K=1、紧凑状态页 | 默认镜像已完成双芯性能对照 |
+| 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页、9,216 tokens 总长度、256 tokens 分块 | release 在 GDN 修复前做过强制通用 TP2 回归。四芯及以上仅做离线预检 |
+
+默认 `QWEN4_PATH=auto`。TP2 自动使用专用优化，TP 大于 2 走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径使用原生草稿输出层，草稿模型保持 eager，只有目标模型在解码时回放图。
+
+| 通用路径 QWEN4_MODE | 目标模型 Decode | MTP | 图捕获行数 |
+|---|---|---|---|
+| `graph-mtp`（默认） | ACLGraph | K=1 | 2 |
+| `graph` | ACLGraph | 关闭 | 1 |
+| `eager-mtp` | eager | K=1 | 无 |
+| `eager` | eager | 关闭 | 无 |
+
+```bash
+# 仅检查本地文件。选用 release 版本时保留 QWEN4_IMAGE=release
+unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH
+QWEN4_TP=2 QWEN4_PATH=generic scripts/serve.sh "$MODEL_DIR" --check
+```
+
+在空闲双芯上强制使用通用路径可单独执行以下命令。改为 `eager` 可同时关闭图和 MTP 做对照。
+
+```bash
+QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"
+```
+
+`QWEN4_PREFILL` 用于专用 TP2 的 P96、P96-base 或 P101。通用模式请保持该变量未设置。兼容旧命令中的 `QWEN4_PREFILL=eager`，它要求通用模式同时关闭图和 MTP。若要恢复双芯专用配置，停止服务后执行 `unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES`，再用默认命令启动。
+
+[启动前检查](../scripts/internal/weights.py)按已校验的模型配置判断能否分片。当前模型有 16 个注意力头，要求能被 TP 整除。2 个 KV 头可按组复制，GDN 的 16 个键头、32 个值头及专家层宽度也要能整分。所以 TP8 每芯分到 2 个查询头，TP16 每芯 1 个。TP3、TP6 和 TP32 等配置会被拒绝。其他并行方式如 PP 或 DP 不在此脚本的范围内。
+
+以下以 TP8 为例。先取消此前设置的 TP2 专用 Prefill 模式。两芯主机也可运行 `--check`，它不测试设备可见性、PCIe 拓扑、HCCL 通信、内存容量或整模精度。
+
+```bash
+unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH
+QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR" --check
+```
+
+确认同一台主机有足够的空闲芯片、主机内存和可用的跨芯 HCCL 通信后再启动。默认设备编号从 0 连续递增到 TP 减一。可用 `QWEN4_DEVICES` 指定顺序，数量必须等于 TP，不能重复。
+
+```bash
+# 示例任选一条，每次仅启动一个服务
+QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR"
+QWEN4_TP=4 QWEN4_DEVICES=2,3,0,1 scripts/serve.sh "$MODEL_DIR"
+```
+
+更多工作进程可能超出默认 18 GiB 容器内存上限。仅在通用路径下，可按主机预算用 `QWEN4_HOST_MEMORY_GIB` 指定正整数 GiB 上限，仍禁用容器交换。没有实测的多芯容量建议。失败时先停止容器，确认设备释放，清除上述变量后再用默认双芯命令恢复。脚本不会在启动失败时自动占用其他芯片。
+
+### 可选的 P101 构建（仅默认镜像）
 
 默认路线可跳过本节。先阅读 [CANN 许可](../csrc/moe/prefill/LICENSE)。在本地准备 [ops-transformer 固定版本](https://atomgit.com/cann/ops-transformer/tree/026e530aebf4d77a41bf2eeb8d0dfff32d9ee6ce)，将下方路径换成源码根目录。准备命令只读挂载其中的 `gmm/quant_grouped_matmul_dequant/op_kernel`，校验八个头文件，在容器临时目录修改副本，编译并核对[两个额外内核](../configs/moe.sha256)。不会下载源码或修改已安装的 CANN。
 
@@ -173,9 +284,9 @@ CANN_OPS_TRANSFORMER="$HOME/src/ops-transformer" QWEN4_PREFILL=p101 scripts/prep
 
 核验通过且两芯空闲后，单独运行 `QWEN4_PREFILL=p101 scripts/serve.sh "$MODEL_DIR"`。该构建也支持 P96。重新执行默认准备步骤会切回仅含基础内核的构建，缺少可选内核时启动 P101 会报错。
 
-前台运行。第二个终端可用 `docker logs -f qwen4-310p` 查看加载和图捕获进度。宿主端口只发布到 127.0.0.1，接口默认无认证。脚本不提供生产级鉴权、资源监控或自动重启。限制容器内存 18 GiB，禁用容器交换，设置共享内存上限 16 GiB。加载时同时观察 `docker stats qwen4-310p`、`vmstat 1`、`npu-smi info`。出现持续换页、设备异常或宿主可用内存低于 2 GiB 时立即停止。
+前台运行。第二个终端可用 `docker logs -f qwen4-310p` 查看加载和图捕获进度。宿主端口只发布到 127.0.0.1，接口默认无认证。脚本不提供生产级鉴权、资源监控或自动重启。默认限制容器内存 18 GiB，禁用容器交换，设置共享内存上限 16 GiB。加载时同时观察 `docker stats qwen4-310p`、`vmstat 1`、`npu-smi info`。出现持续换页、设备异常或宿主可用内存低于 2 GiB 时立即停止。
 
-| 固定参数 | 用途 |
+| 双芯默认参数 | 用途 |
 |---|---|
 | TP2、单序列、关闭前缀缓存 | 压缩状态池与连续逻辑页依赖这些条件 |
 | 262145 最大长度、240 块、4096 分块 | 262144 的输入输出总预算，额外 1 个内部调度槽保留给采样 |
@@ -216,7 +327,7 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-测试结束后停止服务并确认两芯恢复空闲。初版退出时曾出现清理警告，详见[已知问题](performance.md)。
+测试结束后停止服务并确认所有芯片恢复空闲。主动停服时仍可能出现 `EngineDeadError` 和清理警告，详见[已知问题](performance.md)。
 
 ```bash
 docker stop -t 60 qwen4-310p
@@ -228,5 +339,5 @@ npu-smi info
 - **镜像无法找到或缺少 ccec、算子生成脚本**。检查镜像 ID 和架构。需要包含编译树的指定镜像。不要跳过摘要校验。
 - **模型 SHA 不同**。核对 revision、索引、分词器和模型文件来源。先取得相同版本，避免覆盖已验证目录。
 - **找不到 /hc 或设备算子**。重新构建并从仓库根目录运行启动脚本，核对容器只读挂载。不要直接执行裸 `vllm serve`。
-- **OOM、HCCL 或设备占用错误**。先确认服务退出、两芯独占、容器 runtime 和 cgroup 限制生效。不要并行启动第二份实例。
-- **输出异常或退出超时**。记录提交、模型校验、请求体及脱敏日志。停止容器并核对两芯恢复空闲，再决定是否重启。不要将仅一次正确回答视为长上下文质量证明。
+- **OOM、HCCL 或设备占用错误**。先确认服务退出、所选芯片空闲、容器 runtime 和 cgroup 限制生效。不要并行启动第二份实例。
+- **输出异常或退出超时**。记录提交、模型校验、脱敏后的最小复现输入和日志。停止容器并核对所有芯片恢复空闲，再决定是否重启。不要将仅一次正确回答视为长上下文质量证明。

@@ -10,17 +10,32 @@ python3 -B -m tests.accuracy plan isolation
 python3 -B -m tests.accuracy plan p40
 ```
 
-单测阻断 HTTP 客户端，使用模拟的分词和生成结果覆盖报告生成、损坏响应、容限和分歧定位。`reference.py` 提供 QSA 同分选组、单行 GDN、四路 HC 和 PLE 单头哈希的标量参考。使用 Python 浮点和显式 FP16 检查点，未模拟设备全部舍入细节。这些单测只验证参考计算和框架。实际 QSA 的 PyTorch CPU 用例仍走 [check_cpu.sh](../../scripts/check_cpu.sh)，该命令需要 Docker，单独运行。GDN、HC、PLE 真机差分尚未接入。
+单测阻断 HTTP 客户端，使用模拟的分词和生成结果覆盖报告生成、损坏响应、容限和分歧定位。`reference.py` 提供 QSA 同分选组、单行 GDN、四路 HC 和 PLE 单头哈希的标量参考。使用 Python 浮点和显式 FP16 检查点，未模拟设备全部舍入细节。这些单测只验证参考计算和框架。QSA 和 GDN 的分片测试通过 [check_cpu.sh](../../scripts/check_cpu.sh) 在本地 Docker 镜像内用 CPU 单独运行。GDN、HC、PLE 真机差分尚未接入。
+
+### GDN 多芯分片检查
+
+在仓库根目录执行 `scripts/check_cpu.sh`，使用 release 时执行 `QWEN4_IMAGE=release scripts/check_cpu.sh`。测试调用当前实现的 `_bounded_prefill`，不占用 NPU。
+
+- 按 TP2、TP4、TP8、TP16 的本地头数构造输入，覆盖 1、63、64、65、127、128、129、255、256 个 Token。检查完整块长度、尾部每个 Token 的调用顺序、临时槽形状和调用前后原状态是否一致。另测图捕获、多序列、头数或类型不匹配时的回退。
+- 对同一组随机输入，使用 CPU 递推逐步写回 FP16 状态。将各分片的输出和末状态拼回后，与不分片的 32 头参考逐元素比较。该检查只验证分片和状态传递，不覆盖真实 310P 算子或跨芯通信。
 
 ## 计划与判据
 
 | 套件 | 依次发出的请求 | 主要检查 |
 |---|---|---|
 | basic | 算术、中文抽取、Python 表达式 | 严格短答案，不执行模型输出 |
+| parallel | 3 道基础题、255/256/257、2047/2048/2049、4097、8K 聊天检索、重复算术题 | 比较 TP2 专用与通用路径。边界题检查生成一致性，检索题检查整段答案和自然停止，最后一题比较首尾输出和概率 |
+| continuation | 原版 7,936 个输入 Token 的裸文本补全，最多生成 256 个 Token | 独立复现续写行为。检查整段答案和重复，保留失败退出码 |
 | boundary | 2048、4096、81920 前后以及 49152 输入 | 不同配置的首个分歧。单次运行只检查响应结构与重复，未验证开放式回答语义 |
 | retrieval | 4K、16K、32K、64K、128K、192K、256K 各做单针、三针和跨段加法 | 21 次请求。窗口包含 256 个输出预算，允许提前 EOS |
 | isolation | 短 A → 256K 三针 → 短 A → 128K 三针 → 短 A | 同一服务内比较三次 A，需独占服务且不重启，不能混入其他流量 |
 | p40 | 240+16 → 16128+16 → 261888+256 → 240+16 → 4096+4096 | 复用 P40 fast 输入构造，强制输出长度，核对历史输入与生成 ID 哈希及检索首行 |
+
+### 聊天问答与原始续写
+
+- `basic`、`parallel`、`retrieval` 和 `isolation` 中的问答都使用当前服务的单轮聊天模板，设置 `enable_thinking=False`。长题用 `/tokenize` 提取用户消息前后的模板 Token，填充气象记录时为它们留出位置。档案的绝对 Token 偏移、输入总长度和输出预算不变。模板缺失或消息边界无法唯一定位时直接报错。仍通过 `/v1/completions` 提交 Token ID，未添加换行停止词。边界题的开放式续写、`continuation` 和 `p40` 不加模板。
+- 问答要求 `finish=stop`，并检查完整输出。去掉首尾空白后，`format_ok` 记录与标准字符串是否完全一致。`answer_ok` 对三个校验码允许中英文逗号、逗号两侧的空格或制表符。漏项、错序、额外解释、重复整行和数字内部空格均不通过。仅分隔符格式不同不会导致验收失败。开放式续写无标准答案，`format_ok=null`。
+- 需要复查历史过度生成时，在各自的 `parallel` 请求结束后、停服前另跑 `python3 -B -m tests.accuracy run continuation --profile D --allow-inference`，通用路径改用 `--profile generic`。这份报告单独比较。即使第一行正确，后续重复也会返回 1。只有历史 `p40` 验收沿用首行判分及完整输出哈希。
 
 `p40.json` 来自原工程 P40 fast 五条请求，哈希为紧凑 JSON 整数数组的 SHA-256。历史回归用相同站点记录、位置和输出预算。为获取概率，当前使用非流式接口并请求 Top-5，不能据此复现旧计时。历史结果仅用于发现行为变化。固定数字样例也无法代替通用质量评测。
 
@@ -39,10 +54,20 @@ python3 -m tests.accuracy run basic --profile D --allow-inference
 | A | 同一 W8A8 权重的独立参考，Eager、关闭 MTP | A 与 B 检查适配差异 |
 | B | 当前优化实现，Eager、关闭 MTP | B 与 C 检查图模式 |
 | C | ACLGraph、关闭 MTP | C 与 D 检查 MTP |
-| D | 当前公开 TP2 配置 | 重复 D 与 D 检查确定性 |
+| generic | 强制通用路径的 TP2，目标图回放和 MTP K=1 | 与 D 对比通用实现 |
+| D | 默认 TP2 专用配置 | 重复 D 与 D 检查确定性 |
 | FP16 | 对应浮点参考 | 与 A 对比量化差异，生成分歧本身不能量化质量损失 |
 
-标签由操作者声明，不会切换或证明服务配置。目前公开脚本只提供 D，其他配置需另行准备。对比时保持模型、分词器、请求顺序和采样参数一致，每组使用新进程。比较窗口容量时可对两个实例分别运行 boundary。该套件在 49152 输入后只生成至多 32 个 token，覆盖历史第 9 个 token 分歧位置，未复现 P27 的 16384 长生成。
+标签由操作者声明，不会切换或证明服务配置。通用路径还可用 `QWEN4_MODE=eager`、`graph` 和 `eager-mtp` 进行消融。对比时保持模型、分词器、请求顺序和采样参数一致，每组使用新进程。比较窗口容量时可对两个实例分别运行 boundary。该套件在 49152 输入后只生成至多 32 个 token，覆盖历史第 9 个 token 分歧位置，未复现 P27 的 16384 长生成。
+
+## 双芯模拟通用路径
+
+使用同一套镜像、已核验权重和代码。若用 release 镜像，两次启动均需先设置 `export QWEN4_IMAGE=release`。对照用例是确定性贪心生成，最大请求预算 8192 tokens。两种配置的 Prefill 分块、缓存和算子也有差异，比较结果反映整条路径的差异。两芯无法检验四芯以上的实际分片和通信。
+
+1. 确认资源充足、双芯空闲、端口没有其他服务。在服务终端执行 `unset QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES`，再执行 `QWEN4_TP=2 QWEN4_PATH=tp2 scripts/serve.sh "$MODEL_DIR"`。
+2. 服务就绪后，在测试终端运行 `python3 -B -m tests.accuracy run parallel --profile D --allow-inference`。保存报告文件名。停止服务并确认两芯释放。
+3. 在相同条件下执行 `QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"`，再运行 `python3 -B -m tests.accuracy run parallel --profile generic --allow-inference`。确认日志中有 `QWEN4_GENERIC_MTP`、`QWEN4_GENERIC_REPLAY`、目标模型图回放以及非零草稿计数。停止服务并确认释放。
+4. 用下方命令对比两份报告。如有独立续写报告，另作一组比较。不要将边界样例中内容一致当成任务语义正确。
 
 ## 离线比较两份报告
 
@@ -50,7 +75,7 @@ python3 -m tests.accuracy run basic --profile D --allow-inference
 python3 -m tests.accuracy compare "$BASELINE_JSON" "$CANDIDATE_JSON" --atol 0.001
 ```
 
-输入哈希不同或缺少概率时拒绝比较。输出从第 1 个 token 开始编号，比较候选 ID 集合和同 ID 的 logprob 绝对差，检查到首个生成分歧位置为止。默认容限 0.001 是初始筛查策略，需结合重复运行校准。接口不提供全词表原始 logits。非 P40 请求中同一 32-gram 出现至少 4 次会提示复查。P40 强制忽略 EOS，单独记录重复次数并按历史哈希验收。
+当前报告为 schema 2，旧版 schema 1 仍可同版本比较。跨版本、不同套件、输入哈希不同或缺少概率时拒绝比较。命令先打印生成 ID 和 Top-5 对数概率完全一致的请求数，再分别列出基线和候选的验收告警。两份报告完全一致时，若两组都答错，退出码仍为 1。输出从第 1 个 token 开始编号，比较候选 ID 集合和同 ID 的 logprob 绝对差，检查到首个生成分歧位置为止。默认容限 0.001 是初始筛查策略，需结合重复运行校准。接口不提供全词表原始 logits。非 P40 请求中同一 32-gram 出现至少 4 次会提示复查。P40 强制忽略 EOS，单独记录重复次数并按历史哈希验收。
 
 退出码 0 表示当前计划的检查通过，1 表示行为差异或答案未通过，2 表示命令、数据或接口不可用。对比结果还需结合近似同分、截断和量化差异分析。普通 CI 只接入离线单测，硬件任务需独占资源并独立授权。
 
