@@ -440,6 +440,56 @@ class QSATest(unittest.TestCase):
                     for got, want in zip(actual, zip(*ref)):
                         self.assertTrue(torch.equal(got, torch.cat(want)))
 
+    def test_generic_tp_selection(self):
+        """Simulate each rank with non-aligned request tails and both scoring tile sizes."""
+        from qwen4_exp import qsa_generic as g
+        import torch.distributed as dist
+
+        group = object()
+        for world in (2, 4, 8, 16):
+            self.assertEqual(g._shared_prefix(255, world), 0)
+            self.assertEqual(g._shared_prefix(543, world), 512)
+            for limit in (768, 16384):
+                with self.subTest(world=world, limit=limit):
+                    pos = torch.arange(3584, 4127)
+                    visible = (pos + 1) // 4
+                    cols = torch.arange(1031)
+                    keys = cols.float().view(-1, 1)
+                    q = torch.ones(len(pos), 4, 1)
+                    # Distinct increasing positive scores have known Top512 sets.
+                    want = visible[:512, None] - torch.arange(512, 0, -1)
+                    exchanged = []
+
+                    def gather(out, local, *, group):
+                        self.assertEqual(local.dtype, torch.int32)
+                        self.assertEqual(local.shape, (512 // world, 512))
+                        exchanged.append(local)
+                        out.copy_(want)
+
+                    with patch.object(g, "_MAX_BATCH_COLS", limit), \
+                            patch.object(dist, "get_world_size", return_value=world), \
+                            patch.object(dist, "all_gather_into_tensor", gather):
+                        for rank in range(world):
+                            with patch.object(dist, "get_rank", return_value=rank):
+                                shared = g._share(q, keys, visible, pos.tolist(), cols, group)
+                                self.assertTrue(torch.equal(shared, want))
+                    self.assertTrue(torch.equal(torch.cat(exchanged).sort(dim=1).values, want))
+
+    def test_generic_tp_local_fallback(self):
+        from qwen4_exp import qsa_generic as g
+        pos = torch.arange(2048, 2313)
+        cols = torch.arange(578)
+        q = torch.ones(len(pos), 4, 1)
+        keys = torch.zeros(len(cols), 1)
+        lanes = torch.arange(4)
+        with patch.object(g, "_SHARE", False), patch.object(g, "_share", side_effect=AssertionError):
+            tiles = list(g._tiles(q, keys, pos, pos.tolist(), cols, lanes, 2048, 0, len(pos)))
+        self.assertTrue(torch.equal(torch.cat([t[2] for t in tiles]), pos))
+        for a, b, rows, ids, valid in tiles:
+            expected = g._select(q[a:b], keys, rows, rows.tolist(), cols, lanes, 2048)
+            self.assertTrue(torch.equal(ids, expected[0]))
+            self.assertTrue(torch.equal(valid, expected[1]))
+
     def test_generic_fallback(self):
         from qwen4_exp import qsa_generic
         pos = torch.arange(8, 40)

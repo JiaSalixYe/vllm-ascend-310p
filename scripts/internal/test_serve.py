@@ -32,7 +32,8 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         def run(*args, status=0, prefill=None, tp=None, devices=None, memory=None, route=None, mode=None, **settings):
             log.write_text("")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
-            for key in ("QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL", "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE"):
+            for key in ("QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
+                        "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE"):
                 env.pop(key, None)
             for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
                 env.pop("QWEN4_" + key, None)
@@ -73,6 +74,9 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, tp="2", route="generic", prefill="p96", status=2)
         run(model, mode="eager", status=2)
         run(model, route="generic", mode="invalid", status=2)
+        run(model, route="generic", QSA="invalid", status=2)
+        assert "QWEN4_QSA=local " in run(model, route="generic", QSA="local")
+        assert "QWEN4_QSA=" not in run(model, route="tp2", QSA="local")
         for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
             for value in ("", "0", "-1", "1+1", "08", "2 3", "999999999999999999999"):
                 run(model, status=2, **{key: value})
@@ -90,6 +94,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             devices = ",".join(map(str, range(int(tp))))
             assert f"ASCEND_VISIBLE_DEVICES={devices} " in multi
             assert f"--tensor-parallel-size {tp} " in multi and f"QWEN4_TP={tp} " in multi
+            assert "QWEN4_QSA=auto " in multi
             assert "--max-model-len 9216" in multi and "QWEN4_PATH=generic" in multi
             assert "--max-num-seqs 1 " in multi and "--max-num-batched-tokens 256 " in multi
             assert "--num-gpu-blocks-override 64 " in multi

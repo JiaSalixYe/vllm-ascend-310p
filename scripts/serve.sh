@@ -35,6 +35,11 @@ if [[ $path == tp2 && $tp == 2 ]]; then
            --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
            --num-gpu-blocks-override 240 --max-model-len 262145 --max-num-batched-tokens 4096)
 elif [[ $path == generic ]]; then
+  qsa=${QWEN4_QSA-auto}
+  case "$qsa" in
+    auto|local) ;;
+    *) echo "QWEN4_QSA must be auto or local" >&2; exit 2 ;;
+  esac
   prefill=${QWEN4_PREFILL-generic}
   case "$prefill" in
     generic) ;;
@@ -147,7 +152,11 @@ params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${m
         -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1
         -e QWEN4_PATH="$path" -e QWEN4_TP="$tp" -e QWEN4_PREFILL="$prefill"
         "${mounts[@]}")
-if [[ $path == tp2 ]]; then params+=(-e P29_BATCH=1); fi
+if [[ $path == tp2 ]]; then
+  params+=(-e P29_BATCH=1)
+else
+  params+=(-e QWEN4_QSA="$qsa")
+fi
 args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
       "${profile[@]}"
       --no-async-scheduling --max-num-seqs "$seqs" --gpu-memory-utilization 0.92 --served-model-name qwen4
