@@ -1,3 +1,4 @@
+# Modified to optionally accelerate generic 310P prefill.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 """Torch reference for paged Qwen4 QSA on 310P."""
@@ -113,7 +114,8 @@ def _selected_tokens(q, cache, table, query_pos, ratio, budget):
 
 
 def sparse_paged_qsa(
-    indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget
+    indexer, hidden, positions, query, key, value, cache, output, main, raw, compressed, scale, budget,
+    *, prefill=None,
 ):
     """Update the raw and compressed caches, then score each causal sparse row."""
     tokens = raw.num_actual_tokens
@@ -137,6 +139,11 @@ def sparse_paged_qsa(
             _dense_request(
                 query, output, cache_k, cache_v, main.block_table[req], page_size, logical, first, last_dense, scale
             )
+        if prefill is not None and stop - last_dense >= _SPARSE_ROWS_PER_TILE and prefill(
+            query, output, cache, main.block_table[req], index_query, group_cache, compressed.block_table[req],
+            raw.logical_positions, logical, last_dense, stop, ratio, budget, scale,
+        ):
+            continue
         for start in range(last_dense, stop, _SPARSE_ROWS_PER_TILE):
             end = min(start + _SPARSE_ROWS_PER_TILE, stop)
             query_positions = raw.logical_positions[start:end].long()

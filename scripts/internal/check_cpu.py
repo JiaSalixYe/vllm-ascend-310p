@@ -373,6 +373,81 @@ class QSATest(unittest.TestCase):
             with self.subTest(tp=tp):
                 self._paged_chunk_equivalence(qsa_fallback, 16 // tp)
 
+    def test_generic_paged_prefill(self):
+        from qwen4_exp import qsa_generic
+        for tp in (2, 4, 8, 16):
+            with self.subTest(tp=tp):
+                self._paged_chunk_equivalence(qsa_generic, 16 // tp)
+
+    def test_generic_prefill_real_pages(self):
+        """The optimized loop must run on both KV layouts, including a partial tail."""
+        from qwen4_exp import qsa_fallback, qsa_generic
+        torch.manual_seed(28)
+        dim = 16
+        pos = torch.arange(2286, 2321)
+        n = len(pos)
+        pages = torch.tensor([2, 0, 1])
+        group_table = torch.tensor([[1, 2, 0]])
+        raw = NS(num_actual_tokens=n, logical_positions=pos, query_start_loc=torch.tensor([0, n]),
+                 block_table=torch.tensor([[0]]), slot_mapping=pos % 4)
+        main = NS(block_table=pages[None, :], slot_mapping=pages[pos // 1152] * 1152 + pos % 1152)
+        ring = torch.randn(1, 4, 1, dim).half()
+        groups = torch.randn(3, 288, 1, dim).half()
+        hidden, key, value = torch.randn(3, n, 1, dim).half()
+        iq = torch.randn(n, 4, dim).half()
+        q = torch.randn(n, 8, dim).half()
+        for axis in (0, 1):
+            initial = torch.randn(2, 3, 1152, 1, dim).half().transpose(0, axis).contiguous()
+
+            def run(module):
+                cache = initial.clone()
+                idx = NS(compress_ratio=4, index_head_dim=dim,
+                         raw_key_cache=NS(key_cache=ring.clone(), rope_position_cache=None),
+                         compressed_key_cache=NS(kv_cache=groups.clone()), project_qk=lambda h, p: (iq, h),
+                         normalize_compressed_keys=lambda x, p: x)
+                out = torch.empty_like(q)
+                module.sparse_paged_qsa(idx, hidden, pos, q, key, value, cache.unbind(axis), out,
+                                        main, raw, NS(block_table=group_table), dim**-0.5, 2048)
+                return out, cache, idx.compressed_key_cache.kv_cache, idx.raw_key_cache.key_cache
+
+            expected = run(qsa_fallback)
+            with patch.object(qsa_fallback, "_selected_tokens", side_effect=AssertionError("unexpected fallback")):
+                actual = run(qsa_generic)
+            for got, want in zip(actual, expected):
+                torch.testing.assert_close(got, want, atol=0, rtol=0)
+
+    def test_generic_selection_matches_reference(self):
+        """Changing the matmul tile must not reorder equal scores at the TopK cutoff."""
+        from qwen4_exp import qsa_fallback, qsa_generic
+        torch.manual_seed(28)
+        for last, rows in ((2079, 32), (4096, 31), (262143, 9), (262144, 1)):
+            group_count = (last + 1) // 4
+            page = 288
+            pages = (group_count + page - 1) // page
+            table = torch.randperm(pages)
+            groups = torch.randn(pages, page, 1, 8).half()
+            keys = groups.index_select(0, table)[:, :, 0].flatten(0, 1)
+            pos = torch.arange(last + 1 - rows, last + 1)
+            for ties in (False, True):
+                q = torch.randn(rows, 4, 8).half()
+                if ties:
+                    q.zero_()
+                with self.subTest(last=last, ties=ties):
+                    actual = qsa_generic._select(q, keys, pos, pos.tolist(), torch.arange(group_count),
+                                                 torch.arange(4), 2048)
+                    ref = [qsa_fallback._selected_tokens(q[i:i+8], groups, table, pos[i:i+8], 4, 2048)
+                           for i in range(0, rows, 8)]
+                    for got, want in zip(actual, zip(*ref)):
+                        self.assertTrue(torch.equal(got, torch.cat(want)))
+
+    def test_generic_fallback(self):
+        from qwen4_exp import qsa_generic
+        pos = torch.arange(8, 40)
+        cache = torch.empty(2, 5, 8, 1, 16)[..., ::2].unbind()
+        for end, logical in ((7, pos.tolist()), (32, pos.flip(0).tolist()), (32, pos.tolist())):
+            self.assertFalse(qsa_generic._prefill(None, None, cache, None, None, None, None,
+                                                 pos, logical, 0, end, 4, 8, 1.0))
+
     def test_generic_graph_rejection(self):
         from qwen4_exp import qsa_fallback
         for tp in (2, 4, 8, 16):
@@ -406,7 +481,7 @@ class QSATest(unittest.TestCase):
 
     def test_packed_qsa_isolation(self):
         """Compare independent requests with a mixed batch whose order changes."""
-        from qwen4_exp import qsa_fallback as qsa
+        from qwen4_exp import qsa_fallback, qsa_generic
         torch.manual_seed(310)
         n, dim = 321, 8
         q = torch.randn(2, n, 2, dim)
@@ -415,7 +490,7 @@ class QSATest(unittest.TestCase):
         pages = torch.arange(82).reshape(41, 2).T
         compressed = torch.arange(42).reshape(21, 2).T.flip(1)
 
-        def execute(schedule):
+        def execute(qsa, schedule):
             cache = torch.zeros(2, 82, 8, 1, dim).unbind()
             raw = NS(key_cache=torch.zeros(2, 4, 1, dim), rope_position_cache=None)
             groups = NS(kv_cache=torch.zeros(42, 4, 1, dim))
@@ -438,10 +513,13 @@ class QSATest(unittest.TestCase):
                 results[who,p] = y
             return results, *cache, raw.key_cache, groups.kv_cache
 
-        isolated = execute([[(0, 0, n)], [(1, 0, n)]])
-        mixed = execute([[(0, 0, 319), (1, 0, 3)], [(1, 3, n), (0, 319, n)]])
-        for expected, actual in zip(isolated, mixed):
-            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        isolated = execute(qsa_fallback, [[(0, 0, n)], [(1, 0, n)]])
+        for qsa in (qsa_fallback, qsa_generic):
+            for split in (3, 137):
+                with self.subTest(implementation=qsa.__name__, split=split):
+                    mixed = execute(qsa, [[(0, 0, 319), (1, 0, split)], [(1, split, n), (0, 319, n)]])
+                    for expected, actual in zip(isolated, mixed):
+                        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
     def test_generic_long_last_group(self):
         """Exercise the 256K boundary and a partial final group on CPU."""
