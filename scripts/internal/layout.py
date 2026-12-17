@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Locate packages in the native image without importing the Ascend backend."""
+"""Discover packages without imports. Validate release plugins on the final mounts."""
 import hashlib
 import importlib.machinery
 import importlib.metadata
@@ -123,6 +123,33 @@ def discover(pins, profile, arch, image):
     return vllm, ascend, build, vendor
 
 
+def check_release_plugins():
+    # Match vLLM's entry point loader. Calling the returned hooks would start
+    # backend initialization, which is outside this device-free check.
+    required = {
+        "ascend": "register",
+        "ascend_kv_connector": "register_connector",
+        "ascend_model": "register_model",
+        "ascend_model_loader": "register_model_loader",
+        "ascend_service_profiling": "register_service_profiling",
+    }
+    entries = importlib.metadata.distribution("vllm-ascend").entry_points
+    plugins = {(ep.group, ep.name): ep for ep in entries}
+    for name, attr in required.items():
+        group = "vllm.platform_plugins" if name == "ascend" else "vllm.general_plugins"
+        ep = plugins.get((group, name))
+        if ep is None or (ep.module, ep.attr) != ("vllm_ascend", attr):
+            raise ValueError(f"Missing or unexpected {group} entry for {name} in release image")
+        try:
+            hook = ep.load()
+        except Exception as exc:
+            raise ValueError(f"Cannot load {name} ({ep.value}): {exc}. "
+                             "Check the release source and __init__.py, then rerun prepare.sh") from exc
+        if not callable(hook):
+            raise ValueError(f"Plugin {name} ({ep.value}) is not callable")
+    print("Release plugin entry points OK (5/5)", file=sys.stderr)
+
+
 def check_mounts(vllm, ascend, profile, entry_sha=None):
     for module, expected in (("vllm", vllm), ("vllm_ascend", ascend)):
         actual = package_dir(module)
@@ -147,6 +174,7 @@ def check_mounts(vllm, ascend, profile, entry_sha=None):
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise ValueError(f"Wrong mounted artifact: {rel}")
     if profile == "release":
+        check_release_plugins()
         for path in ascend.rglob("*.py"):
             compile(path.read_bytes(), str(path), "exec")
 

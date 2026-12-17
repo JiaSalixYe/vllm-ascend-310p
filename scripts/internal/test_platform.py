@@ -79,6 +79,27 @@ esac
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+    def test_prepare_source_selection(self):
+        # The probe records the selected revision and stops before reading weights.
+        shutil.copytree(ROOT / "scripts", self.work / "scripts")
+        shutil.copyfile(ROOT / "versions.toml", self.work / "versions.toml")
+        (self.work / "configs").mkdir()
+        (self.work / "configs/model.sha256").write_text(
+            hashlib.sha256((self.work / "versions.toml").read_bytes()).hexdigest() + "  versions.toml\n")
+        (self.work / "scripts/internal/source.py").write_text(
+            'import sys\nprint("source", *sys.argv[1:], file=sys.stderr)\nsys.exit(17)\n')
+        (self.work / "scripts/internal/weights.py").write_text("import sys; sys.exit(18)")
+        commit = next(line.split('"')[1] for line in (self.work / "versions.toml").read_text().splitlines()
+                      if line.startswith("commit ="))
+        for profile, flag, status in [("main", [], 18), ("release", [], 17), ("release", ["--offline"], 17)]:
+            env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"],
+                       LOG=str(self.log), MACHINE="aarch64", QWEN4_IMAGE=profile, LOCAL_PLATFORM="linux/arm64")
+            result = subprocess.run(["scripts/prepare.sh", *flag, "."], cwd=self.work, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, status, result.stderr)
+            if profile == "release":
+                self.assertIn(" ".join(["source", commit, *flag]) + "\n", result.stderr)
+
     def test_native_images(self):
         pins = (ROOT / "versions.toml").read_text().splitlines()
         for machine, arch in (("aarch64", "arm64"), ("x86_64", "amd64")):
@@ -217,6 +238,28 @@ esac
         lib.write_bytes(header)
         with self.assertRaisesRegex(ValueError, "ELF architecture"):
             layout.check_release_package(self.work, digest)
+
+    def test_release_plugin_loading(self):
+        def entry(name, attr):
+            group = "vllm.platform_plugins" if name == "ascend" else "vllm.general_plugins"
+            return importlib.metadata.EntryPoint(name, "vllm_ascend:" + attr, group)
+
+        entries = [entry("ascend", "register"), entry("ascend_kv_connector", "register_connector"),
+                   entry("ascend_model", "register_model"), entry("ascend_model_loader", "register_model_loader"),
+                   entry("ascend_service_profiling", "register_service_profiling")]
+        package = SimpleNamespace(**{ep.attr: lambda: self.fail("Called plugin") for ep in entries})
+        with patch("importlib.metadata.distribution", return_value=SimpleNamespace(entry_points=entries)), \
+                patch.dict(sys.modules, {"vllm_ascend": package}):
+            layout.check_release_plugins()
+            del package.register
+            with self.assertRaisesRegex(ValueError, "Cannot load ascend"):
+                layout.check_release_plugins()
+            package.register = None
+            with self.assertRaisesRegex(ValueError, "not callable"):
+                layout.check_release_plugins()
+            entries.pop(0)
+            with self.assertRaisesRegex(ValueError, "platform_plugins"):
+                layout.check_release_plugins()
 
     def test_mount_shadowed(self):
         with patch.object(layout, "package_dir", return_value=self.work / "other"):

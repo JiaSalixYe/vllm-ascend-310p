@@ -4,7 +4,7 @@
 
 Community-driven vLLM-Ascend enhancements for Ascend 310P, focusing on extended model support, performance optimization and practical deployment.
 
-This repository contains the 310P overlay. The default Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image digests and both Git revisions. The default image needs no upstream checkout. The [release image option](docs/deployment.md#release) also requires pinned vLLM-Ascend sources.
+This repository contains the 310P overlay. The default Docker image supplies both vLLM Ascend and vLLM. [versions.toml](versions.toml) records the image digests and both Git revisions. The default image needs no upstream checkout. For the [release image](docs/deployment.md#release), `prepare.sh` reuses verified local sources or fetches the pinned vLLM-Ascend archive directly from GitHub. For offline deployments, see [the pinned source download and directory layout](docs/deployment.md#release-source).
 
 ## Qwen4-35B-A3B W8A8 demo
 
@@ -17,11 +17,11 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 | x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
 | [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
 | [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | Release image tested in an ARM64 VM without NPUs. Inference on ARM hardware remains unverified |
-| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation and supply pinned upstream sources | Build and preflight passed on x86-64. The two-chip inference regression predates the latest GDN fix |
+| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Build and preflight passed on x86-64. The two-chip inference regression predates the latest GDN fix |
 
 ### Quick start
 
-From the repository root on Linux, select your image and TP settings in the same shell you will use for startup. `./scripts/prepare.sh --image-ref` only prints the native image reference. Follow the [deployment guide](docs/deployment.md) to obtain the image, weights and any required sources, then run
+From the repository root on Linux, select your image and TP settings in the same shell you will use for startup. `./scripts/prepare.sh --image-ref` only prints the native image reference. Follow the [deployment guide](docs/deployment.md) to obtain the image and weights, then run
 
 ```bash
 export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"

@@ -150,7 +150,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert ":/python/site-packages/vllm_ascend/_310p/models:ro" in launch
         assert "-BP /layout.py check /alt/vllm /python/site-packages/vllm_ascend" in precheck
         if release:
-            assert "/ascend:/python/site-packages/vllm_ascend:ro" in launch
+            assert "/ascend,dst=/python/site-packages/vllm_ascend,readonly" in launch
             assert not (work / output / "__init__.py").exists()
             entry = work / output / "ascend/__init__.py"
             original = entry.read_bytes()
@@ -168,7 +168,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                 "#!/bin/sh\nset -e\necho attempt >> attempts\nln -sfnT qwen4.new build/qwen4-release\n"
             )
             recovered = run(model, "--check")
-            assert "--runtime=ascend" not in recovered and "/qwen4.new/ascend:/staged:ro" in recovered
+            assert "--runtime=ascend" not in recovered and "/qwen4.new/ascend,dst=/staged,readonly" in recovered
             assert not (prior / "ascend/__init__.py").exists()
             assert entry.read_bytes() == original
             run(model, "--check")

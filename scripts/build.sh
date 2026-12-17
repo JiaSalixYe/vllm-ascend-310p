@@ -12,13 +12,13 @@ if [[ -n ${CANN_OPS_TRANSFORMER:-} ]]; then
   extra=(-v "$headers:/gmm98:ro" -e BUILD_MOE=1)
 fi
 if [[ $profile_name == release ]]; then
-  src=$(realpath -e -- "${VLLM_ASCEND_SRC:-build/vllm-ascend-7cb14fdba}/vllm_ascend") ||
+  src=$(realpath -e -- "${VLLM_ASCEND_SRC:-build/vllm-ascend-${ascend_commit:0:9}}/vllm_ascend") ||
     { echo "Set VLLM_ASCEND_SRC to the pinned Ascend source tree. See docs/deployment.md" >&2; exit 1; }
   [[ -s $src/__init__.py ]] || {
     echo "Missing VLLM_ASCEND_SRC/vllm_ascend/__init__.py. Extract the pinned source tree first." >&2
     exit 1
   }
-  extra+=(-v "$src:/upstream:ro" -e BUILD_RELEASE=1)
+  extra+=(--mount "type=bind,src=$src,dst=/upstream,readonly" -e BUILD_RELEASE=1)
 fi
 check_pinned_image
 mkdir -p build

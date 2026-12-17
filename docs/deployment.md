@@ -2,14 +2,14 @@
 
 本指南适用于 `demo-qwen4-35b-a3b-w8a8` 分支。Docker 服务默认一次处理一个文本请求，使用指定的专家 W8A8 权重和 FP16 计算。一张 Atlas 300I Duo 有两颗 310P3，默认以 TP2 运行。不要混用原始 FP16 或其他量化权重。
 
-[1 环境](#版本和容量) · [2 代码](#获取代码) · [3 镜像](#获取基础镜像) · [4 权重](#下载模型) · [5 准备](#编译与离线检查) · [6 启动](#启动服务) · [7 验收](#验证接口与停止)
+[1 环境](#版本和容量) · [2 代码](#获取代码) · [3 镜像](#获取基础镜像) · [手动下载 vLLM-Ascend](#release-source) · [4 权重](#下载模型) · [5 准备](#编译与离线检查) · [6 启动](#启动服务) · [7 验收](#验证接口与停止)
 
 **先确认镜像可用，再下载约 79 GiB 权重。** 已有镜像和权重的用户可以从[编译与离线检查](#编译与离线检查)开始。升级后请重新构建。
 
 | 你的环境 | 准备前的选择 |
 |---|---|
 | x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。另有[通用路径实测配置](#generic-tp2-test) |
-| 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，另外准备固定版上游源码。支持 MTP K=1 |
+| 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，首次准备时自动获取源码，也可以[手动下载](#release-source)。支持 MTP K=1 |
 | [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。release 已在 ARM64 虚拟机中进行无卡验证，尚未验证 ARM 实机推理 |
 | [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
 
@@ -24,7 +24,7 @@
 | 宿主资源 | 系统可见约 30 GiB RAM。启动前建议至少 22 GiB 可用，优先使用 64 GiB 主机和本地 SSD。建议为镜像、权重和临时文件预留 150 GiB，离线归档另算 |
 | 驱动与固件 | 驱动和 npu-smi 26.1.1，固件 9.0.0.9.220 |
 | Docker | 客户端与服务端 29.1.3，overlayfs，containerd 镜像存储。实测已注册 runc 和 ascend。部署记录使用 Ascend Docker Runtime 26.2.0 安装包，未独立读取运行时二进制版本 |
-| 宿主工具 | Bash、Git、GNU coreutils、tar、Python 3.10.12。使用下载 CLI 还需要 venv 和 pip |
+| 宿主工具 | Bash、Git、GNU coreutils、tar、Python 3.10.12。release 首次自动获取源码还需 `ip`（iproute2）和系统 CA 证书。使用下载 CLI 还需要 venv 和 pip |
 | 容器 | Linux amd64，Ubuntu 22.04.5 LTS，CANN 9.3.0.P253，Python 3.12.13 |
 | 容器内 Python 包 | torch 2.13.0+cpu，torch-npu 2.13.0.post1，transformers 5.19.0 |
 | vLLM | 0.34.0+empty，提交 [62d4bc3c](https://github.com/vllm-project/vllm/commit/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca)，另应用 [MTP 补丁](../patches/qwen4-mtp.patch) |
@@ -120,8 +120,9 @@ nightly 标签会变动。请优先使用 `./scripts/prepare.sh --image-ref` 打
 
 使用上述 ARM64 镜像从空构建目录执行 `prepare.sh --offline`，21 个权重分片、两轮独立编译、35 项 CPU 测试和 TP2/4/8/16 容器挂载检查通过。测试进程检测到转置矩阵乘法异常，自动关闭了 MKLDNN。TP2 的 CPU/Gloo 测试也通过。另用只缺少 `ascend/__init__.py` 的副本运行 `serve.sh --check`，重建后入口文件与固定源码逐字节相同，再次检查不会重复编译。真实 ARM 主机上的 NPU 推理仍待验证。
 
-1. 在下方命令中按摘要获取镜像。另行下载 [7cb14fdba 源码归档](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz)，按实际位置修改 `ARCHIVE`。若已有该提交的干净源码，可跳过解压，直接将 `VLLM_ASCEND_SRC` 指向包含 `vllm_ascend/` 的仓库根目录。
-2. 在仓库根目录运行以下命令。已有对应摘要的本地镜像时跳过 `docker pull`。没有安装 Ascend 运行时的构建机可以跳过 `--image-only`，改用下方的 `--offline` 完成镜像检查与构建。
+**已有镜像和权重时**，在仓库根目录执行 `export QWEN4_IMAGE=release`，清除之前设置的 `CANN_OPS_TRANSFORMER`，然后直接进行[准备](#编译与离线检查)。每次开新终端都要重新选择 release。无需手动创建 `__init__.py`。
+
+**还没有镜像时**，按本机架构拉取并验证镜像。没有安装 Ascend 运行时的构建机可以跳过 `--image-only`，按下方离线说明准备源码后运行 `prepare.sh --offline`。
 
 ```bash
 export QWEN4_IMAGE=release
@@ -130,16 +131,79 @@ IMAGE=$(./scripts/prepare.sh --image-ref) && docker pull "$IMAGE" &&
 ./scripts/prepare.sh --image-only
 ```
 
-镜像检查通过后解压源码。目标目录应为空，避免混入旧版本的文件。
+#### release 源码如何准备
+
+默认镜像（`QWEN4_IMAGE=main`）自带所需源码，可以直接去[下载模型](#下载模型)。使用 release 镜像时，能直连 GitHub 就选自动获取，需要提前下载或离线部署就选[手动准备](#release-source)。
+
+**自动获取**　如果之前手动设置过其他源码目录，先执行 `unset VLLM_ASCEND_SRC`。运行 `./scripts/prepare.sh "$MODEL_DIR"` 时，脚本按以下顺序准备源码。
+
+1. 设置了 `VLLM_ASCEND_SRC` 时，只检查这个路径。它应指向包含 `vllm_ascend/` 的上游仓库根目录，不能指向本补丁仓库。想恢复自动选择，先执行 `unset VLLM_ASCEND_SRC`。
+2. 默认复用 `build/vllm-ascend-7cb14fdba/`。已有目录损坏或校验失败时，脚本会停止并保留原文件。将该目录移到别处备份后再运行准备命令。
+3. 没有本地源码时，宿主机直连 `codeload.github.com` 获取 [versions.toml](../versions.toml) 指定提交的归档。只提取 `vllm_ascend/` 下构建需要的 Python 和 YAML 文件，按路径与内容校验 SHA-256，成功后才发布到上述目录。第二次准备会再次校验并复用。
+
+自动下载仅适用于可确认直连的 Linux 主机，要求单一物理 IPv4 出口，不使用代理、不跟随重定向。遇到隧道、策略路由或无法确认出口时会停止。企业网络、虚拟机或无法直连的主机可使用下方离线方式。`--offline`、`--image-ref`、`--image-only`、单独构建与服务启动均不会下载源码。请保留已校验的源码，供缺文件时离线重建。
+
+<a id="release-source"></a>
+#### 手动下载 vLLM-Ascend 并检查目录
+
+**x86-64 和 ARM64 都下载同一份源码。** 上表的 `7e13ee90c` 和 `5ff8a733c` 是镜像内置版本。手动下载时只用下表中的提交，版本与 [versions.toml 的 vllm-ascend 项](../versions.toml#L1-L3)一致。
+
+| 要确认的内容 | 本版对应值 |
+|---|---|
+| 上游项目 | [vllm-project/vllm-ascend](https://github.com/vllm-project/vllm-ascend/tree/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a) |
+| 完整 Git 提交 | `7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a` |
+| 下载链接 | [下载固定版本的 tar.gz 源码包](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz) |
+| 默认解压位置 | 本仓库根目录下的 `build/vllm-ascend-7cb14fdba/` |
+| 解压后必须存在的入口 | `build/vllm-ascend-7cb14fdba/vllm_ascend/__init__.py` |
+
+**1. 选择 release。** 在部署机上打开 Bash，进入本仓库根目录（能看到 `scripts/prepare.sh` 和 `versions.toml`）。下面的命令在同一个终端执行。
+
+```bash
+export QWEN4_IMAGE=release
+unset CANN_OPS_TRANSFORMER VLLM_ASCEND_SRC
+```
+
+**2. 放置源码。** 以下两种方式选一种。
+
+**方式 A · 下载压缩包，解压到默认位置。** 在能直连 GitHub 的机器上点击上表的下载链接。将压缩包放到部署机的 `$HOME/Downloads/`，也可以把 `ARCHIVE` 改成实际文件路径。压缩包存放位置不限，脚本读取的是解压后的目录。
 
 ```bash
 ARCHIVE="$HOME/Downloads/vllm-ascend-7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz"
-export VLLM_ASCEND_SRC="$PWD/build/vllm-ascend-7cb14fdba"
-mkdir -p "$VLLM_ASCEND_SRC" &&
-tar -xzf "$ARCHIVE" --strip-components=1 -C "$VLLM_ASCEND_SRC"
+DEST="$PWD/build/vllm-ascend-7cb14fdba"
+ls -lh "$ARCHIVE" &&
+mkdir -p build &&
+mkdir "$DEST" &&
+tar -xzf "$ARCHIVE" --strip-components=1 -C "$DEST"
 ```
 
-3. 继续下方权重和准备步骤。每次开新终端准备、检查或启动该版本，都需先 `export QWEN4_IMAGE=release`。请保留外部源码，首次构建及缺文件时的自动重建都需要它。脚本核对源码内容及合并后的运行包，保留 release 镜像的原生扩展和工具链。运行 `unset QWEN4_IMAGE VLLM_ASCEND_SRC` 恢复默认镜像，重新检查对应构建。
+`--strip-components=1` 去掉压缩包最外面带完整提交号的文件夹。若 `mkdir` 提示目标已存在，命令会停止，不会覆盖已有文件。可直接做第 3 步检查。校验失败时，先备份并移走旧目录，再重新解压。
+
+```text
+vllm-ascend-310p/                         ← 当前工作目录
+├── scripts/prepare.sh
+├── vllm_ascend/                          ← 本项目的适配文件，保留原样
+└── build/
+    └── vllm-ascend-7cb14fdba/           ← 脚本默认查找的上游源码根目录
+        └── vllm_ascend/
+            └── __init__.py              ← 上游自带，不能手工创建空文件
+```
+
+**方式 B · 复用其他位置已有的同版本源码。** 将下面的示例路径改为实际的上游源码根目录。路径应停在 `vllm_ascend/` 的上一级。每次打开新终端都要重新设置这个变量。
+
+```bash
+export VLLM_ASCEND_SRC="$HOME/src/vllm-ascend-7cb14fdba"
+```
+
+**3. 先离线检查源码。** 两种方式都可运行下方命令。无需 Docker、模型或 NPU。检查会核对入口文件和所有构建所需的 Python、YAML 文件。
+
+```bash
+python3 -B scripts/internal/source.py --offline 7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a &&
+echo "Source check passed"
+```
+
+成功时会打印实际使用的源码根目录和 `Source check passed`。如果提示 `Missing or empty`，先检查解压时是否多套了一层目录，或 `VLLM_ASCEND_SRC` 是否误指向本项目。若提示 `SHA256 mismatch`，请检查下载版本与本地改动，不要跳过校验。
+
+**4. 继续部署。** 还没有权重就先[下载模型](#下载模型)。已有镜像和权重就直接[编译与检查](#编译与离线检查)。构建成功后脚本会生成 `build/qwen4-release/ascend/__init__.py`，无需向这个目录解压或复制源码。想恢复默认镜像时，执行 `unset QWEN4_IMAGE VLLM_ASCEND_SRC` 后重新准备。
 
 ### 离线导入
 
@@ -194,7 +258,7 @@ du -sh "$MODEL_DIR"
 
 ## 编译与离线检查
 
-先设置 `MODEL_DIR`、镜像和芯片数。使用 release 时确认 `QWEN4_IMAGE=release` 和上游源码路径。多芯示例见[通用路径](#multi-chip)。以下命令不会启动 NPU 服务。
+先设置 `MODEL_DIR`、镜像和芯片数。使用 release 时先执行 `export QWEN4_IMAGE=release`。脚本会[自动准备上游源码](#release-源码如何准备)，也可[手动下载并校验](#release-source)。多芯示例见[通用路径](#multi-chip)。以下命令不会启动 NPU 服务。
 
 ```bash
 ./scripts/prepare.sh "$MODEL_DIR"
@@ -229,7 +293,7 @@ python3 -B scripts/internal/test_release.py "$MODEL_DIR"
 1. [预检](../scripts/internal/pins.sh)核对镜像摘要和两份源码的完整 Git 提交号。[路径探测](../scripts/internal/layout.py)保留镜像自带的 `PYTHONPATH`，定位实际导入的 vLLM、vLLM Ascend、算子编译树和 GDN 内核。构建与挂载共用探测结果。
 2. 宿主机校验模型配置、分词器、模型代码、索引及 21 个分片的大小和 SHA-256。日常启动仅复查元数据和分片字节数，重新下载或移动模型后再执行完整准备。
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
-4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。release 还会核对挂载前后的包入口摘要，并使用容器里的 Python 检查原生扩展文件名和 ELF 架构。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
+4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。release 还会核对挂载前后的包入口摘要，并使用容器里的 Python 检查原生扩展文件名和 ELF 架构。预检按镜像中的插件声明加载五个注册入口，确认它们可以调用，成功时显示 `Release plugin entry points OK (5/5)`。预检不执行注册函数，也不测试 NPU 推理。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
 
 脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
@@ -237,7 +301,7 @@ python3 -B scripts/internal/test_release.py "$MODEL_DIR"
 
 构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 Python 适配文件，并按 [kernels.sha256](../configs/kernels.sha256) 校验算子源码。构建输出按[主机架构](#主机架构)选择校验方法，文件范围见[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)，包括 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
 
-可用 `python3 -B -m unittest scripts.internal.test_platform` 验证架构选择、包查找和产物校验。构建后可执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
+可用 `python3 -B -m unittest scripts.internal.test_platform scripts.internal.test_source` 离线验证架构选择、源码获取、包查找、插件入口和产物校验。构建后可执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
 
 ## 启动服务
 
@@ -460,6 +524,7 @@ npu-smi info
 ## 常见问题
 
 - **镜像无法找到或缺少 ccec、算子生成脚本**。检查镜像 ID 和架构。需要包含编译树的指定镜像。不要跳过摘要校验。
+- **插件报 `has no attribute 'register'`**。本仓库的 `vllm_ascend/` 只含适配文件，没有顶层入口。真正的入口来自固定源码的 `vllm_ascend/__init__.py`。检查是否指定了错误的 `VLLM_ASCEND_SRC`，还原修改过的镜像配置和校验脚本，按[源码准备步骤](#release-源码如何准备)重新准备。
 - **release 缺少 `__init__.py` 或报 `NoneType ... origin`**。正确入口是 `build/qwen4-release/ascend/__init__.py`。若先前忽略了校验失败，恢复原脚本并执行完整的 `./scripts/prepare.sh "$MODEL_DIR"`。请勿手工补空文件。
 - **已经完整准备过，后来入口丢了**。在仓库根目录设置 `export QWEN4_IMAGE=release`，确认 `VLLM_ASCEND_SRC` 指向固定源码根目录，默认使用 `build/vllm-ascend-7cb14fdba`。运行 `./scripts/serve.sh "$MODEL_DIR" --check`。若入口缺失、为空、误建成目录，或旧版 ARM64 构建缺少镜像记录，检查和正常启动都会尝试一次离线重建。新目录通过包、原生扩展和算子校验后才切换链接。重建失败会保留旧目录并停止。若 `build/qwen4-release` 是普通目录而非脚本生成的链接，先将它移到别处保留备份，再重新准备。
 - **原生扩展不匹配**。如果看到 `Python ABI` 或 `ELF architecture` 报错，请核对镜像架构、镜像版本和容器中的 Python。不要复制其他机器的扩展文件。选用受支持的本机镜像重新准备。

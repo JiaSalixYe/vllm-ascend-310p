@@ -27,6 +27,13 @@ echo "Image and upstream revisions OK"
 if [[ $1 == --image-only ]]; then exit 0; fi
 sums="$PWD/configs/model.sha256"
 check_files "Model metadata" "$model" "$sums"
+if [[ $profile_name == release ]]; then
+  source_args=("$ascend_commit")
+  if "$offline"; then source_args+=(--offline); fi
+  VLLM_ASCEND_SRC=$(python3 -B scripts/internal/source.py "${source_args[@]}")
+  export VLLM_ASCEND_SRC
+  echo "Release Python/YAML sources verified (${ascend_commit:0:9})"
+fi
 python3 scripts/internal/weights.py "$model"
 scripts/build.sh
 scripts/check_cpu.sh

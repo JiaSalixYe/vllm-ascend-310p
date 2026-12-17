@@ -156,7 +156,7 @@ mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$moe:/qwen4-moe.sha256:ro
         -v "$model:/models:ro" -v "$out/hc:/hc:ro"
         -v "$out/model.py:$vllm_pkg/models/qwen4_exp/amd/model.py:ro")
 if [[ $profile_name == release ]]; then
-  mounts+=(-v "$out/ascend:$ascend_pkg:ro")
+  mounts+=(--mount "type=bind,src=$out/ascend,dst=$ascend_pkg,readonly")
 fi
 while read -r rel; do
   test -e "$PWD/$rel"
@@ -170,10 +170,13 @@ while read -r digest rel; do
   esac
 done < "$template"
 entry_sha=()
+probe=()
 if [[ $profile_name == release ]]; then
   verify_release_native "$out"
   digest=$(sha256sum < "$out/ascend/__init__.py")
   entry_sha=("${digest%% *}")
+  probe=(--tmpfs /tmp:rw,size=128m --cpus=2 --memory=2g --memory-swap=2g
+         -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e OMP_NUM_THREADS=1)
 fi
 params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
@@ -194,7 +197,7 @@ args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
 # Check actual Python resolution with all binds in place before allowing the
 # Ascend runtime, including when the operator starts without a prior --check.
 docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges -e HOME=/tmp "${mounts[@]}" \
+  --security-opt no-new-privileges -e HOME=/tmp "${probe[@]}" "${mounts[@]}" \
   -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
   -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name" "${entry_sha[@]}"
 if [[ ${2:-} == --check ]]; then

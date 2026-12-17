@@ -11,7 +11,11 @@ profile_name=${QWEN4_IMAGE-main}
 registry=$(awk -F'"' '/^repository *=/ {print $2}' versions.toml)
 case "$profile_name" in
   main) template="$PWD/configs/artifacts.sha256" ;;
-  release) template="$PWD/configs/artifacts-release.sha256" ;;
+  release)
+    template="$PWD/configs/artifacts-release.sha256"
+    ascend_commit=$(awk -F'"' '/^\[/ { pin = ($0 == "[vllm-ascend]") } pin && /^commit *=/ { print $2 }' versions.toml)
+    [[ $ascend_commit =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid vllm-ascend commit in versions.toml" >&2; exit 1; }
+    ;;
   *) echo "QWEN4_IMAGE must be main or release" >&2; exit 2 ;;
 esac
 # The host may lack tomllib. Read only the (index, native child) pairs.
@@ -95,7 +99,7 @@ check_files() {
 # Use the original package from a fresh container, before any overlay hides it.
 verify_release_native() {
   docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
-    --security-opt no-new-privileges -v "$1/ascend:/staged:ro" \
+    --security-opt no-new-privileges --mount "type=bind,src=$1/ascend,dst=/staged,readonly" \
     -v "$PWD/scripts/internal/release.py:/verify.py:ro" --entrypoint python3 "$image" \
     -IB /verify.py /staged "$ascend_pkg"
 }
