@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Locate packages in the native image without importing the Ascend backend."""
 import hashlib
+import importlib.machinery
 import importlib.metadata
 import importlib.util
 import json
@@ -19,6 +20,24 @@ def package_dir(module):
     if init.name != "__init__.py" or not init.is_file() or init.parent.name != module:
         raise ValueError(f"{module}: unexpected package origin {init}")
     return init.parent
+
+
+def check_release_package(package, entry_sha=None):
+    # Resolve the extension with the container's interpreter, without importing
+    # the NPU backend or assuming any particular Python version or CPU name.
+    if entry_sha is not None and hashlib.sha256((package / "__init__.py").read_bytes()).hexdigest() != entry_sha:
+        raise ValueError("Mounted vllm_ascend/__init__.py differs from the verified release package")
+    spec = importlib.machinery.PathFinder.find_spec("vllm_ascend_C", [str(package)])
+    if spec is None or not isinstance(spec.loader, importlib.machinery.ExtensionFileLoader):
+        raise ValueError("No vllm_ascend_C extension for the container Python ABI")
+    # Even a generic .so filename can hide a library for a different CPU.
+    with open(sys.executable, "rb") as stream:
+        python = stream.read(20)
+    with open(spec.origin, "rb") as stream:
+        extension = stream.read(20)
+    if (len(extension) != 20 or extension[:4] != b"\x7fELF" or extension[4:6] != python[4:6]
+            or extension[18:20] != python[18:20]):
+        raise ValueError("vllm_ascend_C ELF architecture does not match the container Python")
 
 
 def checkout(name, package, expected):
@@ -77,16 +96,24 @@ def gdn_inputs(build, vendor, template, name):
     return stem, scripts[0]
 
 
-def discover(pins, profile, arch, image):
+def image_revision(pins, profile, arch, image):
     docker = pins["docker"]
-    release = profile == "release"
-    digests = ((pins["release"]["index"], pins["release"][arch]) if release
-               else (docker["image_id"], docker[f"{arch}_manifest"]))
-    if image not in (*digests, *(docker["repository"] + "@" + d for d in digests)):
-        raise ValueError("Docker image ID mismatch")
+    digest = image.removeprefix(docker["repository"] + "@")
+    if profile == "release":
+        for snapshot in pins["release"]["snapshots"]:
+            if arch in snapshot and digest in (snapshot["index"], snapshot[arch]):
+                return snapshot["ascend_commit"]
+    elif digest in (docker["image_id"], docker[f"{arch}_manifest"]):
+        return pins["vllm-ascend"]["commit"]
+    raise ValueError("Docker image ID mismatch")
+
+
+def discover(pins, profile, arch, image):
+    commit = image_revision(pins, profile, arch, image)
     vllm, ascend = package_dir("vllm"), package_dir("vllm_ascend")
+    if profile == "release":
+        check_release_package(ascend)
     checkout("vllm", vllm, pins["vllm"]["commit"])
-    commit = pins["release"]["ascend_commit"] if release else pins["vllm-ascend"]["commit"]
     build = checkout("vllm-ascend", ascend, commit) / "csrc/build"
     if not (build / "binary/ascend310p/gen").is_dir():
         raise ValueError(f"Missing 310P compiler inputs under {build}")
@@ -96,11 +123,15 @@ def discover(pins, profile, arch, image):
     return vllm, ascend, build, vendor
 
 
-def check_mounts(vllm, ascend, profile):
+def check_mounts(vllm, ascend, profile, entry_sha=None):
     for module, expected in (("vllm", vllm), ("vllm_ascend", ascend)):
         actual = package_dir(module)
         if actual != expected:
             raise ValueError(f"{module}: expected mount at {expected}, Python found {actual}")
+    if profile == "release":
+        if not entry_sha:
+            raise ValueError("Missing verified release entry digest")
+        check_release_package(ascend, entry_sha)
     model = vllm / "models/qwen4_exp/amd/model.py"
     if not model.is_file():
         raise ValueError(f"Missing model mount: {model}")
@@ -128,6 +159,6 @@ if __name__ == "__main__":
             with open("/versions.toml", "rb") as f:
                 print(*discover(tomllib.load(f), *sys.argv[2:]), sep="\n")
         else:
-            check_mounts(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+            check_mounts(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Image layout ({sys.argv[1]}): {error}")

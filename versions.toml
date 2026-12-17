@@ -19,6 +19,14 @@ commit = "026e530aebf4d77a41bf2eeb8d0dfff32d9ee6ce"
 # Optional binary base. Use the pinned vllm-ascend Python sources above.
 [release]
 tag = "nightly-releases-v0.34.0-310p"
+
+# Newest verified snapshot first for each native architecture.
+[[release.snapshots]]
+index = "sha256:9a597ed0a7325ac50c6605d5401cefdeb301b03156cf4bc8763503b44626c8d3"
+arm64 = "sha256:8d3b2aedfa9d54881b1abda023cdff71ee387b9f8cfa46fdf1f47958ceb679e6"
+ascend_commit = "5ff8a733c1a554307a98e7c1b71360390d84cf26"
+
+[[release.snapshots]]
 index = "sha256:0216e7af76cf7fd85767178566040fcbfc678e1fafa9ff5d0ed74cc819604558"
 amd64 = "sha256:f5a9e108731eabf1972c08bb4e07b54ea91707ce7bc905af7629eaccaa21ccc4"
 arm64 = "sha256:8ee151e6aae1e59e711fdad42b22fad7a8515fa78a1177140b65c05567805be1"

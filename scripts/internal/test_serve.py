@@ -156,7 +156,23 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             original = entry.read_bytes()
             entry.unlink()
             run(model, "--check", status=1, error="ascend/__init__.py")
-            entry.write_bytes(original)
+            # Simulate a successful isolated rebuild and verify that --check
+            # re-resolves the published symlink, without touching the damaged tree.
+            prior = work / "build/qwen4.prior"
+            (work / output).rename(prior)
+            (work / output).symlink_to(prior.name)
+            replacement = work / "build/qwen4.new"
+            shutil.copytree(prior, replacement)
+            (replacement / "ascend/__init__.py").write_bytes(original)
+            (work / "scripts/build.sh").write_text(
+                "#!/bin/sh\nset -e\necho attempt >> attempts\nln -sfnT qwen4.new build/qwen4-release\n"
+            )
+            recovered = run(model, "--check")
+            assert "--runtime=ascend" not in recovered and "/qwen4.new/ascend:/staged:ro" in recovered
+            assert not (prior / "ascend/__init__.py").exists()
+            assert entry.read_bytes() == original
+            run(model, "--check")
+            assert (work / "attempts").read_text().splitlines() == ["attempt"]
             unexpected = work / output / "ascend/unexpected.py"
             unexpected.touch()
             run(model, "--check", status=1)

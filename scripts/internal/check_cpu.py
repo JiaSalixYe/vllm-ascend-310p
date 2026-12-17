@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 import sys
+import platform
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -16,6 +17,26 @@ from qwen4_exp import draft, prefill, qsa_long as impl
 from unittest.mock import patch
 
 torch.set_num_threads(1)
+
+
+# CPU reference tests only. Some ARM64 backends miscompute small transposed
+# matmuls under emulation. Check the same row alone and in a batch against FP64.
+def check_arm_matmul():
+    generator = torch.Generator().manual_seed(310)
+    q = torch.randn(2, 8, generator=generator)
+    k = torch.randn(80, 8, generator=generator)
+    reference = (q.double()[:, None] * k.double()).sum(-1)
+    for n in (1, 2):
+        torch.testing.assert_close((q[-n:] @ k.T).double(), reference[-n:], atol=1e-6, rtol=1e-5)
+
+
+if platform.machine() in ("aarch64", "arm64"):
+    try:
+        check_arm_matmul()
+    except AssertionError:
+        print("ARM CPU matmul disagrees with FP64. Retrying CPU tests without MKLDNN.", flush=True)
+        torch.backends.mkldnn.enabled = False
+        check_arm_matmul()
 
 
 def helpers(path, *names):

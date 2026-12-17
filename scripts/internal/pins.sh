@@ -8,29 +8,60 @@ esac
 # Keep image inspection and every Docker invocation on the native platform.
 export DOCKER_DEFAULT_PLATFORM="linux/$arch"
 profile_name=${QWEN4_IMAGE-main}
+registry=$(awk -F'"' '/^repository *=/ {print $2}' versions.toml)
 case "$profile_name" in
-  main) index_key=image_id; child_key=${arch}_manifest; template="$PWD/configs/artifacts.sha256" ;;
-  release) index_key=index; child_key=$arch; template="$PWD/configs/artifacts-release.sha256" ;;
+  main) template="$PWD/configs/artifacts.sha256" ;;
+  release) template="$PWD/configs/artifacts-release.sha256" ;;
   *) echo "QWEN4_IMAGE must be main or release" >&2; exit 2 ;;
 esac
-index=$(awk -F'"' -v key="$index_key" '$1 ~ ("^" key " *=") {print $2}' versions.toml)
-child=$(awk -F'"' -v key="$child_key" '$1 ~ ("^" key " *=") {print $2}' versions.toml)
-registry=$(awk -F'"' '/^repository *=/ {print $2}' versions.toml)
-[[ $index =~ ^sha256:[0-9a-f]{64}$ && $child =~ ^sha256:[0-9a-f]{64}$ && -n $registry ]] ||
-  { echo "Invalid $arch Docker pins in versions.toml" >&2; exit 1; }
+# The host may lack tomllib. Read only the (index, native child) pairs.
+# The container independently parses TOML and verifies the matching Git revision.
+pairs=$(awk -F'"' -v profile="$profile_name" -v arch="$arch" '
+  /^\[/ { selected = (profile == "main" ? $0 == "[docker]" : $0 == "[[release.snapshots]]"); idx = ""; native = "" }
+  selected && /^(index|image_id) *=/ { idx = $2 }
+  selected && $1 ~ ("^" arch "(_manifest)? *=") { native = $2 }
+  selected && idx && native { print idx, native; selected = 0 }
+' versions.toml)
+mapfile -t snapshots <<< "$pairs"
+[[ -n $registry && ${#snapshots[@]} -gt 0 ]] || { echo "Missing $arch image pins" >&2; exit 1; }
+for pair in "${snapshots[@]}"; do
+  [[ $pair =~ ^sha256:[0-9a-f]{64}\ sha256:[0-9a-f]{64}$ ]] ||
+    { echo "Invalid $arch Docker pins in versions.toml" >&2; exit 1; }
+done
+read -r index child <<< "${snapshots[0]}"
 image_ref="$registry@$child"
 
-check_pinned_image() {
-  # A multi-platform index may be present with just the wrong child loaded.
-  for image in "$image_ref" "$registry@$index" "$child" "$index"; do
-    if [[ $(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null) == "linux/$arch" ]]; then
-      break
+# Only a known child may select a snapshot. artifacts.py verifies the full record.
+select_built_snapshot() {
+  local pair recorded
+  [[ -f $1 && ! -L $1 ]] || { echo "Missing $1. Run scripts/build.sh." >&2; return 1; }
+  recorded=$(head -c "${#child}" "$1")
+  for pair in "${snapshots[@]}"; do
+    if [[ ${pair#* } == "$recorded" ]]; then
+      snapshots=("$pair")
+      child=$recorded
+      image_ref="$registry@$child"
+      return
     fi
-    image=
+  done
+  echo "Unsupported release image in $1. Run scripts/build.sh." >&2
+  return 1
+}
+
+check_pinned_image() {
+  local pair
+  for pair in "${snapshots[@]}"; do
+    read -r index child <<< "$pair"
+    for image in "$registry@$child" "$registry@$index" "$child" "$index"; do
+      if [[ $(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}' 2>/dev/null) == "linux/$arch" ]]; then
+        break 2
+      fi
+      image=
+    done
   done
   if [[ -z $image ]]; then
-    echo "Check Docker access and load the native linux/$arch image $image_ref. See docs/deployment.md" >&2
-    exit 1
+    echo "No supported local linux/$arch image. Check Docker access or load $image_ref. A nightly tag may have changed. See docs/deployment.md" >&2
+    return 1
   fi
   # Keep the image's PYTHONPATH, matching the CLI. -P excludes the probe's directory.
   local result
@@ -59,4 +90,12 @@ check_files() {
     echo "$label: checksum failed (${manifest##*/}). Check the files listed above before continuing." >&2
     return 1
   }
+}
+
+# Use the original package from a fresh container, before any overlay hides it.
+verify_release_native() {
+  docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
+    --security-opt no-new-privileges -v "$1/ascend:/staged:ro" \
+    -v "$PWD/scripts/internal/release.py:/verify.py:ro" --entrypoint python3 "$image" \
+    -IB /verify.py /staged "$ascend_pkg"
 }

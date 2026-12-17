@@ -10,7 +10,7 @@
 |---|---|
 | x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。另有[通用路径实测配置](#generic-tp2-test) |
 | 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，另外准备固定版上游源码。支持 MTP K=1 |
-| [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。已做模拟检查，尚未验证 ARM 实机 |
+| [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。release 已在 ARM64 虚拟机中进行无卡验证，尚未验证 ARM 实机推理 |
 | [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
 
 架构、镜像、芯片数分别选择。ARM64 和多芯通用路径均为实验性适配。启动前先通过离线检查，启动后再从宿主机[验证接口](#验证接口与停止)。实测范围和已知限制见[验证记录](performance.md)。
@@ -72,14 +72,14 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 | Linux 主机 | Docker 平台 | 验证范围 |
 |---|---|---|
 | x86_64 | linux/amd64 | 两种镜像已在本机断网构建、完成 CPU 测试和挂载预检。双芯推理结果见[验证记录](performance.md) |
-| aarch64 | linux/arm64 | 实验性。已核对两个固定索引中的 ARM64 子摘要，并模拟选镜像、CANN 库路径和原生扩展校验。尚未在 ARM 机器上拉取、构建或推理 |
+| aarch64 | linux/arm64 | 实验性。QEMU 全系统模拟下使用 ARM64 Docker 和 release 镜像验证构建和挂载。未接入 310P |
 
 ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。升级后请在目标机上重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。脚本自动选择架构，release 的原生扩展与目标镜像中的原件核对。镜像仍须包含固定提交的源码和 310P 算子编译树。
 
 - **x86-64** 沿用仓库中按镜像固定的编译产物 SHA-256。
 - **ARM64** 使用相同的源码校验。脚本在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录，因此准备时间会更长。后续启动按构建目录内的 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
 
-本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。两次编译的流程已用 x86-64 镜像演练，仍需 ARM 实机验证。
+本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。ARM 实机还需要验证驱动、设备通信和推理。
 
 ### 默认镜像
 
@@ -102,14 +102,26 @@ docker pull "$IMAGE" && ./scripts/prepare.sh --image-only
 <a id="release"></a>
 ### 可选镜像 nightly-releases-v0.34.0-310p
 
-[versions.toml](../versions.toml) 同时固定了 amd64 和 arm64 子清单。对应多架构摘要为 `sha256:0216e7af76cf7fd85767178566040fcbfc678e1fafa9ff5d0ed74cc819604558`。标签可能漂移，建议直接使用下方子清单。实测 amd64 镜像自带 vLLM 与默认版本相同，但 vLLM-Ascend 为 [7e13ee90c](https://github.com/vllm-project/vllm-ascend/commit/7e13ee90cbde76a7da310b37c2291741dea387f2)，缺少当前适配依赖的 Python 模块，不能直接替换镜像名。
+nightly 标签会变动。请优先使用 `./scripts/prepare.sh --image-ref` 打印的本机镜像引用。已有镜像时，脚本按 [versions.toml](../versions.toml) 的顺序查找本地可用版本，核对架构、镜像摘要和镜像内的 Git 提交。每个版本都有自己的对应关系。下载或导入其他日期的同名标签可能无法匹配。
+
+| 架构 | 子镜像摘要前缀 | 镜像内 vLLM-Ascend | 使用方式 |
+|---|---|---|---|
+| amd64 | `f5a9e108731e` | `7e13ee90c` | 原 x86-64 版本 |
+| arm64 | `8d3b2aedfa9d` | `5ff8a733c` | ARM64 首选，2026-12-17 镜像 |
+| arm64 | `8ee151e6aae1` | `7e13ee90c` | 兼容原有本地镜像。旧摘要在本次获取时返回 404，未复测此版 ARM64 镜像 |
+
+这几组镜像都使用 vLLM `62d4bc3c7` 和外部 vLLM-Ascend `7cb14fdba` 的 Python 源码。外部源码用于补齐 Qwen4 依赖的模块，原生库和算子工具链仍取自本机镜像。已有 ARM64 构建会优先使用其记录的原镜像。换镜像后请重新运行准备命令。
 
 本次直接从 Quay 获取的 amd64 镜像使用 Ubuntu 22.04.5、CANN Toolkit 9.3.0.P031 和 vLLM-Ascend 0.34.0rc2.dev165+g7e13ee90c。Python、torch、torch-npu、transformers 和 vLLM 版本同上表。仅提供基础内核，P101 仍需默认镜像。已有旧构建的用户升级后须重新准备，两个版本各自使用完整校验清单。
 
 **验证范围**　x86-64 已完成离线构建。两套镜像各通过 35 项 CPU 测试、TP2/4/8 多进程 CPU 测试及 TP2/4/8/16 挂载预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
 
+**ARM64 无卡环境**　QEMU 虚拟机运行 Linux 5.15.0-208-generic、Docker 29.1.3、overlayfs 和 runc。首选 ARM64 镜像内为 CANN 9.3.0.P031、Python 3.12.13、torch 2.13.0+cpu、torch-npu 2.13.0.post1+dev20261216、transformers 5.19.0、vLLM 0.34.0+empty 和 vLLM-Ascend 0.34.0rc2.dev199+g5ff8a733c。
+
+使用上述 ARM64 镜像从空构建目录执行 `prepare.sh --offline`，21 个权重分片、两轮独立编译、35 项 CPU 测试和 TP2/4/8/16 容器挂载检查通过。测试进程检测到转置矩阵乘法异常，自动关闭了 MKLDNN。TP2 的 CPU/Gloo 测试也通过。另用只缺少 `ascend/__init__.py` 的副本运行 `serve.sh --check`，重建后入口文件与固定源码逐字节相同，再次检查不会重复编译。真实 ARM 主机上的 NPU 推理仍待验证。
+
 1. 在下方命令中按摘要获取镜像。另行下载 [7cb14fdba 源码归档](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz)，按实际位置修改 `ARCHIVE`。若已有该提交的干净源码，可跳过解压，直接将 `VLLM_ASCEND_SRC` 指向包含 `vllm_ascend/` 的仓库根目录。
-2. 在仓库根目录运行以下命令。已离线导入对应摘要时跳过 `docker pull`。
+2. 在仓库根目录运行以下命令。已有对应摘要的本地镜像时跳过 `docker pull`。没有安装 Ascend 运行时的构建机可以跳过 `--image-only`，改用下方的 `--offline` 完成镜像检查与构建。
 
 ```bash
 export QWEN4_IMAGE=release
@@ -127,7 +139,7 @@ mkdir -p "$VLLM_ASCEND_SRC" &&
 tar -xzf "$ARCHIVE" --strip-components=1 -C "$VLLM_ASCEND_SRC"
 ```
 
-3. 继续下方权重和准备步骤。每次开新终端准备、检查或启动该版本，都需先 `export QWEN4_IMAGE=release`。只有构建时需要外部源码。脚本核对源码内容及合并后的运行包，保留 release 镜像的原生扩展和工具链。运行 `unset QWEN4_IMAGE VLLM_ASCEND_SRC` 恢复默认镜像，重新检查对应构建。
+3. 继续下方权重和准备步骤。每次开新终端准备、检查或启动该版本，都需先 `export QWEN4_IMAGE=release`。请保留外部源码，首次构建及缺文件时的自动重建都需要它。脚本核对源码内容及合并后的运行包，保留 release 镜像的原生扩展和工具链。运行 `unset QWEN4_IMAGE VLLM_ASCEND_SRC` 恢复默认镜像，重新检查对应构建。
 
 ### 离线导入
 
@@ -190,12 +202,34 @@ du -sh "$MODEL_DIR"
 
 **通过标准**　看到 `Verified shard 21/21`、35 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
+### 只做无卡验收
+
+没有安装 Ascend Docker Runtime 的构建机也可以检查部署流程。准备好本地镜像、权重和所需源码后执行
+
+```bash
+./scripts/prepare.sh --offline "$MODEL_DIR"
+```
+
+此模式只要求 Docker 有 `runc`，仍会完整校验权重、编译算子、执行 CPU 测试并检查真实容器挂载。最后应看到 `Offline preparation passed`。这一步不检查 Ascend 运行时、驱动、设备通信或推理。上卡前请在目标机按正常流程准备。
+
+ARM64 的 CPU 测试会先用 FP64 参考值检查转置矩阵乘法。部分 QEMU 配置下，PyTorch 的 MKLDNN 后端给出了错误的分数。若检查失败，脚本会提示并仅在 CPU 测试进程中关闭该后端，重新检查后再执行原有测试。任何剩余误差仍按原阈值判断。推理服务不受这个设置影响。
+
+### 验证 release 缺文件恢复
+
+维护者更新 release 镜像、Python 扩展或挂载脚本后，可在完成准备的目标架构上运行以下回归。需要保留固定版本的上游源码和本地镜像。测试只使用 runc，在 `build/` 下的独立临时副本中操作，会执行一次完整重编译。日常部署无需运行这组测试。
+
+```bash
+python3 -B scripts/internal/test_release.py "$MODEL_DIR"
+```
+
+脚本先验证正常挂载，再从副本中移除 `ascend/__init__.py`。缺少源码时应停止并保留原链接。提供固定源码后应该自动重建并通过挂载检查，入口文件内容必须与上游一致。最后一次检查不提供源码，验证已恢复的构建可以直接复用。
+
 ### 部署原理
 
 1. [预检](../scripts/internal/pins.sh)核对镜像摘要和两份源码的完整 Git 提交号。[路径探测](../scripts/internal/layout.py)保留镜像自带的 `PYTHONPATH`，定位实际导入的 vLLM、vLLM Ascend、算子编译树和 GDN 内核。构建与挂载共用探测结果。
 2. 宿主机校验模型配置、分词器、模型代码、索引及 21 个分片的大小和 SHA-256。日常启动仅复查元数据和分片字节数，重新下载或移动模型后再执行完整准备。
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
-4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
+4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。release 还会核对挂载前后的包入口摘要，并使用容器里的 Python 检查原生扩展文件名和 ELF 架构。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
 
 脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
@@ -426,7 +460,9 @@ npu-smi info
 ## 常见问题
 
 - **镜像无法找到或缺少 ccec、算子生成脚本**。检查镜像 ID 和架构。需要包含编译树的指定镜像。不要跳过摘要校验。
-- **找不到 `vllm_ascend` 或 `__init__.py`**。选择 release 时先执行 `export QWEN4_IMAGE=release`，再运行 `./scripts/prepare.sh --image-only`，确认输出中两份源码的版本和包路径。成功构建后的入口是 `build/qwen4-release/ascend/__init__.py`。缺失时核对 `VLLM_ASCEND_SRC` 后重新准备，不要手动创建空文件。
+- **release 缺少 `__init__.py` 或报 `NoneType ... origin`**。正确入口是 `build/qwen4-release/ascend/__init__.py`。若先前忽略了校验失败，恢复原脚本并执行完整的 `./scripts/prepare.sh "$MODEL_DIR"`。请勿手工补空文件。
+- **已经完整准备过，后来入口丢了**。在仓库根目录设置 `export QWEN4_IMAGE=release`，确认 `VLLM_ASCEND_SRC` 指向固定源码根目录，默认使用 `build/vllm-ascend-7cb14fdba`。运行 `./scripts/serve.sh "$MODEL_DIR" --check`。若入口缺失、为空、误建成目录，或旧版 ARM64 构建缺少镜像记录，检查和正常启动都会尝试一次离线重建。新目录通过包、原生扩展和算子校验后才切换链接。重建失败会保留旧目录并停止。若 `build/qwen4-release` 是普通目录而非脚本生成的链接，先将它移到别处保留备份，再重新准备。
+- **原生扩展不匹配**。如果看到 `Python ABI` 或 `ELF architecture` 报错，请核对镜像架构、镜像版本和容器中的 Python。不要复制其他机器的扩展文件。选用受支持的本机镜像重新准备。
 - **多项校验失败**。先看第一项的文件名和阶段。`Overlay sources` 与 `Kernel sources` 对应仓库文件，检查分支、文件完整性和换行符。`Model metadata` 对应模型快照。`Compiled artifacts` 或 `ARM64 artifact check` 对应本机构建结果，确认镜像与构建目录匹配后重新准备。不要跳过检查或用失败产物改写仓库清单。
 - **模型 SHA 不同**。核对 revision、索引、分词器和模型文件来源。先取得相同版本，避免覆盖已验证目录。
 - **找不到 /hc 或设备算子**。重新构建并从仓库根目录运行启动脚本，核对容器只读挂载。不要直接执行裸 `vllm serve`。

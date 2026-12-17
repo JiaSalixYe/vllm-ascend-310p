@@ -91,14 +91,51 @@ configs="$PWD/configs"
 source scripts/internal/pins.sh
 if [[ $profile_name == release ]]; then
   [[ $prefill != p101 ]] || { echo "P101 requires QWEN4_IMAGE=main" >&2; exit 2; }
-  out=$(realpath -e build/qwen4-release)
-  python3 -B scripts/internal/release.py "$out/ascend"
-else
-  out=$(realpath -e build/qwen4-current)
 fi
 check_files "Overlay sources" . "$configs/overlay.sha256"
 check_files "Kernel sources" . "$configs/kernels.sha256"
 check_files "Model metadata" "$model" "$configs/model.sha256"
+checks=(--size-only --tp "$tp")
+if [[ $path == generic ]]; then checks+=(--max-model-len "$length"); fi
+python3 scripts/internal/weights.py "$model" "${checks[@]}"
+# Generate indices only after validating the degree against the pinned model.
+devices=${QWEN4_DEVICES-$(seq -s, 0 "$((tp - 1))")}
+if ! [[ $devices =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] ||
+   [[ $(tr ',' '\n' <<< "$devices" | sort -u | wc -l) != "$tp" ]] ||
+   [[ $(tr ',' '\n' <<< "$devices" | wc -l) != "$tp" ]]; then
+  echo "QWEN4_DEVICES must list exactly $tp distinct device indices" >&2
+  exit 2
+fi
+if [[ $path == generic ]]; then
+  echo "Experimental generic TP$tp: $mode, length=$length, batch=$batch, sequences=$seqs, blocks=$blocks. Check host RAM, idle devices and HCCL connectivity." >&2
+fi
+if [[ $profile_name == release ]]; then
+  link=build/qwen4-release
+  missing=
+  if [[ ! -f $link/ascend/__init__.py || ! -s $link/ascend/__init__.py ]]; then
+    missing=$link/ascend/__init__.py
+  elif [[ $arch == arm64 && ! -e $link/arm64-artifacts-release.build && ! -L $link/arm64-artifacts-release.build ]]; then
+    # Old release builds predate the native ARM64 inventory. Never synthesize
+    # a record from unverified output or substitute a different image for it.
+    missing=$link/arm64-artifacts-release.build
+  fi
+  if [[ -n $missing ]]; then
+    echo "Missing or invalid $missing." >&2
+    if [[ -e $link && ! -L $link ]]; then
+      echo "$link is not a managed symlink. Move it aside and run scripts/prepare.sh again." >&2
+      exit 1
+    fi
+    echo "Rebuilding release in a new directory from pinned sources (one attempt, no downloads)." >&2
+    scripts/build.sh
+  fi
+  out=$(realpath -e "$link")
+  python3 -B scripts/internal/release.py "$out/ascend"
+  if [[ $arch == arm64 ]]; then
+    select_built_snapshot "$out/arm64-artifacts-release.build"
+  fi
+else
+  out=$(realpath -e build/qwen4-current)
+fi
 verify_outputs() {
   if [[ $arch == arm64 ]]; then
     python3 -B scripts/internal/artifacts.py "$out" "$1" "$child" || return 1
@@ -113,20 +150,6 @@ moe="$configs/moe.sha256"
 if [[ $prefill == p101 ]]; then
   moe=$(verify_outputs "$moe") ||
     { echo "P101 requires a build with CANN_OPS_TRANSFORMER. See docs/deployment.md" >&2; exit 1; }
-fi
-checks=(--size-only --tp "$tp")
-if [[ $path == generic ]]; then checks+=(--max-model-len "$length"); fi
-python3 scripts/internal/weights.py "$model" "${checks[@]}"
-# Generate indices only after validating the degree against the pinned model.
-devices=${QWEN4_DEVICES-$(seq -s, 0 "$((tp - 1))")}
-if ! [[ $devices =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] ||
-   [[ $(tr ',' '\n' <<< "$devices" | sort -u | wc -l) != "$tp" ]] ||
-   [[ $(tr ',' '\n' <<< "$devices" | wc -l) != "$tp" ]]; then
-  echo "QWEN4_DEVICES must list exactly $tp distinct device indices" >&2
-  exit 2
-fi
-if [[ $path == generic ]]; then
-  echo "Experimental generic TP$tp: $mode, length=$length, batch=$batch, sequences=$seqs, blocks=$blocks. Check host RAM, idle devices and HCCL connectivity." >&2
 fi
 check_pinned_image
 mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$moe:/qwen4-moe.sha256:ro"
@@ -146,12 +169,11 @@ while read -r digest rel; do
       mounts+=(-v "$out/$rel:$vendor/$rel:ro") ;;
   esac
 done < "$template"
+entry_sha=()
 if [[ $profile_name == release ]]; then
-  # Check native extensions before the overlay hides the image's original package.
-  docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
-    --security-opt no-new-privileges -v "$out/ascend:/staged:ro" \
-    -v "$PWD/scripts/internal/release.py:/verify.py:ro" --entrypoint python3 "$image" \
-    -IB /verify.py /staged "$ascend_pkg"
+  verify_release_native "$out"
+  digest=$(sha256sum < "$out/ascend/__init__.py")
+  entry_sha=("${digest%% *}")
 fi
 params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
@@ -174,7 +196,7 @@ args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
 docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges -e HOME=/tmp "${mounts[@]}" \
   -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
-  -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name"
+  -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name" "${entry_sha[@]}"
 if [[ ${2:-} == --check ]]; then
   docker image inspect "$image" --format '{{.Id}}'
   echo "Local files checked. No devices started."

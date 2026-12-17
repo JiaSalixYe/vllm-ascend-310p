@@ -42,8 +42,10 @@ def from_image(rel):
 
 def verify_package(root, installed=None):
     # A single package digest would reject the native extensions on other CPUs.
-    if not (root / "__init__.py").is_file():
-        raise ValueError("Missing release package entry ascend/__init__.py. Rebuild using QWEN4_IMAGE=release")
+    entry = root / "__init__.py"
+    if root.is_symlink() or entry.is_symlink() or not entry.is_file() or not entry.stat().st_size:
+        raise ValueError(f"Missing or invalid release package entry ascend/__init__.py at {entry}. "
+                         "Rebuild using QWEN4_IMAGE=release")
     paths = list(files(root))
     verify(root, FRONTEND_SHA, (p for p in paths if not from_image(p)), stage="release Python frontend")
     if platform.machine() in ("x86_64", "amd64"):

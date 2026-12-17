@@ -4,7 +4,6 @@ cd "$(dirname "$0")/.."
 source scripts/internal/pins.sh
 check_files "Overlay sources" . "$PWD/configs/overlay.sha256"
 check_files "Kernel sources" . "$PWD/configs/kernels.sha256"
-check_pinned_image
 extra=()
 if [[ -n ${CANN_OPS_TRANSFORMER:-} ]]; then
   [[ $profile_name == main ]] || { echo "P101 requires QWEN4_IMAGE=main" >&2; exit 2; }
@@ -15,9 +14,13 @@ fi
 if [[ $profile_name == release ]]; then
   src=$(realpath -e -- "${VLLM_ASCEND_SRC:-build/vllm-ascend-7cb14fdba}/vllm_ascend") ||
     { echo "Set VLLM_ASCEND_SRC to the pinned Ascend source tree. See docs/deployment.md" >&2; exit 1; }
-  test -d "$src"
+  [[ -s $src/__init__.py ]] || {
+    echo "Missing VLLM_ASCEND_SRC/vllm_ascend/__init__.py. Extract the pinned source tree first." >&2
+    exit 1
+  }
   extra+=(-v "$src:/upstream:ro" -e BUILD_RELEASE=1)
 fi
+check_pinned_image
 mkdir -p build
 out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")
 compile_native() {
@@ -35,11 +38,19 @@ compile_native() {
     if [[ ${COMPARE_BUILD:-0} != 1 ]]; then tar -C /out -cf - .; fi'
 }
 compile_native | tar -C "$out" -xf -
+# tar may restore the world-writable tmpfs mode. Keep the tree readable by runc.
+if [[ $profile_name == release ]]; then chmod 755 "$out"; fi
 if [[ $arch == arm64 ]]; then
   echo "ARM64: verifying compiler outputs with a second clean build" >&2
   compile_native -e COMPARE_BUILD=1 -v "$out:/first:ro"
 fi
 if [[ $profile_name == release ]]; then
+  # Validate the extracted host files immediately before switching the release link.
+  python3 -B scripts/internal/release.py "$out/ascend"
+  verify_release_native "$out"
+  if [[ $arch == amd64 ]]; then
+    check_files "Extracted release artifacts" "$out" "$template"
+  fi
   ln -sfnT "${out##*/}" build/qwen4-release
 else
   ln -sfnT "${out##*/}" build/qwen4-current

@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline tests. No Docker daemon, network, or Ascend hardware required."""
 import hashlib
+import importlib
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 import subprocess
@@ -28,6 +30,7 @@ case "$1 $2" in
   'info --format') printf 'runc\\nascend\\n' ;;
   'image inspect')
     echo "$3" >> "$LOG"
+    if [ -n "${ONLY_IMAGE:-}" ] && [ "$3" != "$ONLY_IMAGE" ]; then exit 1; fi
     echo "$LOCAL_PLATFORM" ;;
   'run --rm')
     test "$DOCKER_DEFAULT_PLATFORM" = "$LOCAL_PLATFORM"
@@ -52,17 +55,71 @@ esac
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stdout.strip()
 
+    def test_offline_mode_only_relaxes_ascend_runtime(self):
+        self.stub("docker", """
+case "$1 $2" in
+  'info --format') echo "$RUNTIME" ;;
+  'image inspect') echo linux/amd64 ;;
+  'run --rm') printf "%s\\n" /custom/vllm /other/vllm_ascend /src-tree/csrc/build /other/vllm_ascend/_cann_ops_custom/vendors/alt/kernel/ascend310p ;;
+  *) exit 2 ;;
+esac
+""")
+        env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"],
+                   QWEN4_IMAGE="release", MACHINE="x86_64", RUNTIME="runc")
+        for runtime, args, message in (
+            ("runc", ["--image-only"], "Missing Docker runtime: ascend"),
+            ("runc", [str(self.work)], "Missing Docker runtime: ascend"),
+            ("ascend", ["--offline", str(self.work)], "Missing Docker runtime: runc"),
+            ("runc", ["--offline", str(self.work)], "Model metadata: checksum failed"),
+            ("runc", ["--offline", "--image-only"], "Usage:"),
+        ):
+            with self.subTest(runtime=runtime, args=args):
+                result = subprocess.run(["scripts/prepare.sh", *args], cwd=ROOT, env=dict(env, RUNTIME=runtime),
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
     def test_native_images(self):
         pins = (ROOT / "versions.toml").read_text().splitlines()
         for machine, arch in (("aarch64", "arm64"), ("x86_64", "amd64")):
             for profile in ("release", "main"):
                 key = arch if profile == "release" else arch + "_manifest"
-                digest, = [line.split('"')[1] for line in pins if line.startswith(key + " =")]
+                digest = next(line.split('"')[1] for line in pins if line.startswith(key + " ="))
                 ref = self.prepare(machine, profile, "--image-ref")
                 self.assertTrue(ref.endswith("@" + digest))
                 self.assertEqual(self.log.read_text(), "")
                 self.prepare(machine, profile, "--image-only", "linux/" + arch)
                 self.assertEqual(self.log.read_text().splitlines(), [ref, "ran"])
+
+    def test_release_snapshot_fallback_and_record(self):
+        pins = (ROOT / "versions.toml").read_text().splitlines()
+        newest, previous = [line.split('"')[1] for line in pins if line.startswith("arm64 =")][:2]
+        with patch.dict(os.environ, ONLY_IMAGE=previous):
+            self.prepare("aarch64", "release", "--image-only", "linux/arm64")
+        attempts = self.log.read_text().splitlines()
+        self.assertTrue(attempts[0].endswith("@" + newest))
+        self.assertEqual(attempts[-2:], [previous, "ran"])
+        record = self.work / "build-record"
+        env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"],
+                   MACHINE="aarch64", QWEN4_IMAGE="release")
+        cmd = ["bash", "-ec", 'source scripts/internal/pins.sh; select_built_snapshot "$1"; '
+               'echo "$child ${#snapshots[@]}"', "probe", str(record)]
+        record.write_text(previous + "0" * 128)
+        self.assertEqual(subprocess.check_output(cmd, cwd=ROOT, env=env, text=True).strip(), previous + " 1")
+        record.write_text("sha256:" + "0" * 192)
+        self.assertNotEqual(subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True).returncode, 0)
+
+    def test_release_revision_is_tied_to_arch_and_digest(self):
+        pins = {"docker": {"repository": "example.invalid/repo"}, "release": {"snapshots": [
+            {"index": "new", "arm64": "new-arm", "ascend_commit": "second"},
+            {"index": "old", "arm64": "old-arm", "amd64": "old-x86", "ascend_commit": "first"},
+        ]}}
+        for arch, ref, commit in (("arm64", "new-arm", "second"), ("arm64", "old", "first"),
+                                  ("amd64", "old-x86", "first"), ("arm64", "new", "second")):
+            self.assertEqual(layout.image_revision(pins, "release", arch, "example.invalid/repo@" + ref), commit)
+        for arch, ref in (("arm64", "old-x86"), ("amd64", "new"), ("arm64", "unknown")):
+            with self.assertRaisesRegex(ValueError, "ID mismatch"):
+                layout.image_revision(pins, "release", arch, ref)
 
     def test_no_emulation_or_foreign_child(self):
         for profile in ("main", "release"):
@@ -89,7 +146,7 @@ esac
         staged, image = self.work / "staged", self.work / "image"
         staged.mkdir()
         image.mkdir()
-        (staged / "__init__.py").touch()
+        (staged / "__init__.py").write_text("pass")
         (staged / "model.py").write_text("pass")
         frontend = release.tree_sha(staged, release.files(staged))
         name = "vllm_ascend_C.cpython-312-aarch64-linux-gnu.so"
@@ -140,6 +197,27 @@ esac
         with self.assertRaisesRegex(ValueError, "found 2"):
             layout.kernel_dir(package)
 
+    def test_release_mount_requires_matching_entry_and_native_abi(self):
+        entry = self.work / "__init__.py"
+        entry.write_bytes(b"pass")
+        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "differs from"):
+            layout.check_release_package(self.work, "0" * 64)
+        (self.work / "vllm_ascend_C.incompatible-python.so").touch()
+        with self.assertRaisesRegex(ValueError, "Python ABI"):
+            layout.check_release_package(self.work, digest)
+        # Only inspect ELF headers. No library or NPU backend is loaded.
+        lib = self.work / "vllm_ascend_C.so"
+        with open(sys.executable, "rb") as interpreter:
+            header = bytearray(interpreter.read(20))
+        lib.write_bytes(header)
+        importlib.invalidate_caches()
+        layout.check_release_package(self.work, digest)
+        header[18] ^= 1
+        lib.write_bytes(header)
+        with self.assertRaisesRegex(ValueError, "ELF architecture"):
+            layout.check_release_package(self.work, digest)
+
     def test_mount_shadowed(self):
         with patch.object(layout, "package_dir", return_value=self.work / "other"):
             with self.assertRaisesRegex(ValueError, "expected mount"):
@@ -148,6 +226,38 @@ esac
     def test_release_entry_point_required(self):
         with self.assertRaisesRegex(ValueError, "ascend/__init__.py"):
             release.verify_package(self.work)
+        (self.work / "__init__.py").touch()
+        with self.assertRaisesRegex(ValueError, "ascend/__init__.py"):
+            release.verify_package(self.work)
+
+    def test_incomplete_extraction_keeps_last_release(self):
+        # Even a successful compiler and tar pipeline must not publish a partial package.
+        shutil.copytree(ROOT / "scripts", self.work / "scripts")
+        for name in ("versions.toml", "configs", "vllm_ascend", "csrc", "patches"):
+            (self.work / name).symlink_to(ROOT / name)
+        prior = self.work / "build/qwen4.prior"
+        prior.mkdir(parents=True)
+        current = prior.parent / "qwen4-release"
+        current.symlink_to(prior.name)
+        source = self.work / "source/vllm_ascend"
+        source.mkdir(parents=True)
+        (source / "__init__.py").write_text("pass")
+        (self.work / "partial/ascend").mkdir(parents=True)
+        self.stub("docker", """
+case "$*" in
+  "image inspect "*) echo linux/amd64 ;;
+  *"/layout.py discover "*) printf "%s\\n" /x/vllm /y/vllm_ascend /z/csrc/build /y/vllm_ascend/_cann_ops_custom/vendors/x/kernel/ascend310p ;;
+  *"/src/scripts/internal/build.py"*) tar -C partial -cf - . ;;
+  *) exit 2 ;;
+esac
+""")
+        env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"],
+                   MACHINE="x86_64", QWEN4_IMAGE="release", VLLM_ASCEND_SRC=str(source.parent),
+                   CANN_OPS_TRANSFORMER="")
+        result = subprocess.run(["scripts/build.sh"], cwd=self.work, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ascend/__init__.py", result.stderr)
+        self.assertEqual(current.resolve(), prior)
 
     def test_native_inventory(self):
         template = self.work / "artifacts-release.sha256"
