@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Run after scripts/build.sh with a local checkpoint. Docker is stubbed."""
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,18 +19,22 @@ if __name__ == "__main__":
     artifacts = "artifacts-release" if release else "artifacts"
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        for name in ("scripts", "configs", "vllm_ascend", output):
+        for name in ("scripts", "configs", "vllm_ascend", "csrc", output):
             shutil.copytree(root / name, work / name)
         shutil.copy(root / "versions.toml", work)
         docker = work / "docker"
         docker.write_text('''#!/bin/sh
 echo "$*" >> docker.log
+case "$*" in
+  *"/layout.py discover "*) printf "%s\\n" /alt/vllm /python/site-packages/vllm_ascend /src-tree/csrc/build /python/site-packages/vllm_ascend/_cann_ops_custom/vendors/native/kernel/ascend310p ;;
+esac
 if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
 ''')
         docker.chmod(0o755)
         log = work / "docker.log"
 
-        def run(*args, status=0, prefill=None, tp=None, devices=None, memory=None, route=None, mode=None, **settings):
+        def run(*args, status=0, error=None, prefill=None, tp=None, devices=None, memory=None,
+                route=None, mode=None, **settings):
             log.write_text("")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
             for key in ("QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
@@ -55,6 +60,8 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                 env=env,
             )
             assert result.returncode == status, (args, result.stderr)
+            if error is not None:
+                assert error in result.stderr, (error, result.stderr)
             if status:
                 assert not log.read_text(), "unexpected Docker invocation"
             return log.read_text()
@@ -126,27 +133,42 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "QWEN4_PREFILL=p101" in run(model, prefill="p101")
             obj.write_bytes(b"bad")
         run(model, prefill="p101", status=2 if release else 1)
-        launch = run(model)
+        commands = run(model).splitlines()
+        precheck, = (line for line in commands if "/layout.py check " in line)
+        launch, = (line for line in commands if "--runtime=ascend" in line)
+        assert commands.index(precheck) < commands.index(launch)
+        assert precheck.count("/kernel/ascend310p/") == 4
         assert "--max-model-len 262145 --max-num-batched-tokens 4096" in launch
         assert "--num-gpu-blocks-override 240" in launch and "--max-num-seqs 1 " in launch
         assert "QWEN4_PATH=tp2" in launch and "P29_BATCH=1" in launch
         assert "--tensor-parallel-size 2" in launch and "--speculative-config" in launch
         assert "QWEN4_PREFILL=p96" in launch and "--no-async-scheduling" in launch
         assert "--runtime=ascend" in launch and launch.count("/kernel/ascend310p/") == 4
-        assert f"/{artifacts}.sha256:/qwen4-artifacts.sha256:ro" in launch
+        prefix = "arm64-" if platform.machine() in ("aarch64", "arm64") else ""
+        assert f"/{prefix}{artifacts}.sha256:/qwen4-artifacts.sha256:ro" in launch
+        assert ":/alt/vllm/models/qwen4_exp/amd/model.py:ro" in launch
+        assert ":/python/site-packages/vllm_ascend/_310p/models:ro" in launch
+        assert "-BP /layout.py check /alt/vllm /python/site-packages/vllm_ascend" in precheck
         if release:
-            assert "/ascend:/vllm-workspace/vllm-ascend/vllm_ascend:ro" in launch
+            assert "/ascend:/python/site-packages/vllm_ascend:ro" in launch
+            assert not (work / output / "__init__.py").exists()
+            entry = work / output / "ascend/__init__.py"
+            original = entry.read_bytes()
+            entry.unlink()
+            run(model, "--check", status=1, error="ascend/__init__.py")
+            entry.write_bytes(original)
             unexpected = work / output / "ascend/unexpected.py"
             unexpected.touch()
             run(model, "--check", status=1)
             unexpected.unlink()
-        for folder, manifest in [(".", "overlay"), (output, artifacts)]:
+        for folder, manifest in [(".", "overlay"), (".", "kernels"), (output, artifacts)]:
             for line in (work / "configs" / (manifest + ".sha256")).read_text().splitlines():
                 path = work / folder / line.split()[1]
                 original = path.read_bytes()
                 path.unlink()
                 run(model, "--check", status=1)
                 path.write_bytes(original + b"corrupt")
-                run(model, status=1)
+                # Invalid JSON can fail before a digest is available.
+                run(model, status=1, error=path.name)
                 path.write_bytes(original)
         print("Serve argument, mount and integrity checks passed.")

@@ -74,7 +74,12 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 | x86_64 | linux/amd64 | 两种镜像已在本机断网构建、完成 CPU 测试和挂载预检。双芯推理结果见[验证记录](performance.md) |
 | aarch64 | linux/arm64 | 实验性。已核对两个固定索引中的 ARM64 子摘要，并模拟选镜像、CANN 库路径和原生扩展校验。尚未在 ARM 机器上拉取、构建或推理 |
 
-ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。用下方相同命令在目标主机上构建。release 的原生库与固定镜像内的文件逐项核对，Python 源码、310P 算子产物仍须通过固定哈希校验。若 ARM 镜像里的 Git 版本、编译工具链或算子字节不同，预检或构建会停止。请保留失败项及实际摘要，不要用本机产物覆盖仓库校验清单。
+ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。升级后请在目标机上重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。脚本自动选择架构，release 的原生扩展与目标镜像中的原件核对。镜像仍须包含固定提交的源码和 310P 算子编译树。
+
+- **x86-64** 沿用仓库中按镜像固定的编译产物 SHA-256。
+- **ARM64** 使用相同的源码校验。脚本在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录，因此准备时间会更长。后续启动按构建目录内的 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
+
+本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。两次编译的流程已用 x86-64 镜像演练，仍需 ARM 实机验证。
 
 ### 默认镜像
 
@@ -101,7 +106,7 @@ docker pull "$IMAGE" && ./scripts/prepare.sh --image-only
 
 本次直接从 Quay 获取的 amd64 镜像使用 Ubuntu 22.04.5、CANN Toolkit 9.3.0.P031 和 vLLM-Ascend 0.34.0rc2.dev165+g7e13ee90c。Python、torch、torch-npu、transformers 和 vLLM 版本同上表。仅提供基础内核，P101 仍需默认镜像。已有旧构建的用户升级后须重新准备，两个版本各自使用完整校验清单。
 
-**验证范围**　x86-64 已完成离线构建。本次可配置调度改动通过了 27 项 CPU 测试及 TP2、TP4、TP8、TP16 预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
+**验证范围**　x86-64 已完成离线构建。两套镜像各通过 35 项 CPU 测试、TP2/4/8 多进程 CPU 测试及 TP2/4/8/16 挂载预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
 
 1. 在下方命令中按摘要获取镜像。另行下载 [7cb14fdba 源码归档](https://github.com/vllm-project/vllm-ascend/archive/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a.tar.gz)，按实际位置修改 `ARCHIVE`。若已有该提交的干净源码，可跳过解压，直接将 `VLLM_ASCEND_SRC` 指向包含 `vllm_ascend/` 的仓库根目录。
 2. 在仓库根目录运行以下命令。已离线导入对应摘要时跳过 `docker pull`。
@@ -183,22 +188,22 @@ du -sh "$MODEL_DIR"
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-**通过标准**　看到 `Verified shard 21/21`、27 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
+**通过标准**　看到 `Verified shard 21/21`、35 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
 ### 部署原理
 
-1. [预检](../scripts/internal/pins.sh)在隔离容器里用 Git 核对镜像内两份源码的完整提交号。基础镜像提供框架、编译器和算子模板。
+1. [预检](../scripts/internal/pins.sh)核对镜像摘要和两份源码的完整 Git 提交号。[路径探测](../scripts/internal/layout.py)保留镜像自带的 `PYTHONPATH`，定位实际导入的 vLLM、vLLM Ascend、算子编译树和 GDN 内核。构建与挂载共用探测结果。
 2. 宿主机校验模型配置、分词器、模型代码、索引及 21 个分片的大小和 SHA-256。日常启动仅复查元数据和分片字节数，重新下载或移动模型后再执行完整准备。
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
-4. 手动启动时，Docker 将适配文件只读覆盖到镜像的上游路径。停止并删除临时容器后，基础镜像和宿主模型目录都保持原样。
+4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
 
 脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
 启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。默认只提供模型目录会启动双芯服务。
 
-构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 35 个 Python 文件。构建输出按[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)核对 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
+构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 Python 适配文件，并按 [kernels.sha256](../configs/kernels.sha256) 校验算子源码。构建输出按[主机架构](#主机架构)选择校验方法，文件范围见[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)，包括 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
 
-如需回归测试，可在构建后执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
+可用 `python3 -B -m unittest scripts.internal.test_platform` 验证架构选择、包查找和产物校验。构建后可执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
 
 ## 启动服务
 
@@ -421,6 +426,8 @@ npu-smi info
 ## 常见问题
 
 - **镜像无法找到或缺少 ccec、算子生成脚本**。检查镜像 ID 和架构。需要包含编译树的指定镜像。不要跳过摘要校验。
+- **找不到 `vllm_ascend` 或 `__init__.py`**。选择 release 时先执行 `export QWEN4_IMAGE=release`，再运行 `./scripts/prepare.sh --image-only`，确认输出中两份源码的版本和包路径。成功构建后的入口是 `build/qwen4-release/ascend/__init__.py`。缺失时核对 `VLLM_ASCEND_SRC` 后重新准备，不要手动创建空文件。
+- **多项校验失败**。先看第一项的文件名和阶段。`Overlay sources` 与 `Kernel sources` 对应仓库文件，检查分支、文件完整性和换行符。`Model metadata` 对应模型快照。`Compiled artifacts` 或 `ARM64 artifact check` 对应本机构建结果，确认镜像与构建目录匹配后重新准备。不要跳过检查或用失败产物改写仓库清单。
 - **模型 SHA 不同**。核对 revision、索引、分词器和模型文件来源。先取得相同版本，避免覆盖已验证目录。
 - **找不到 /hc 或设备算子**。重新构建并从仓库根目录运行启动脚本，核对容器只读挂载。不要直接执行裸 `vllm serve`。
 - **OOM、HCCL 或设备占用错误**。先确认服务退出、所选芯片空闲、容器 runtime 和 cgroup 限制生效。不要并行启动第二份实例。

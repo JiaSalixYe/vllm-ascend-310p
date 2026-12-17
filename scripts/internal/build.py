@@ -12,8 +12,6 @@ repo = Path('/src')
 configs = repo / 'configs'
 out = Path('/out')
 work = Path('/tmp')
-base = Path('/vllm-workspace/vllm-ascend/csrc/build')
-binary = base / 'binary/ascend310p'
 
 
 def check(path, expected):
@@ -25,7 +23,7 @@ def check(path, expected):
 
 def prepare_model():
     model = Path('vllm/models/qwen4_exp/amd/model.py')
-    source = Path('/vllm-workspace/vllm') / model
+    source = Path(os.environ['VLLM_PACKAGE']) / model.relative_to('vllm')
     check(source, 'e5e22870aa3efcbcdf2e2c996bc5f217d3e0a75a29986efce50d24e3445ae3b6')
     model.parent.mkdir(parents=True)
     shutil.copyfile(source, model)
@@ -86,25 +84,25 @@ def build_moe():
     replace_section("x", "    // Per-row single-rounding DynamicQuant", "\n}", "quant.inc")
     shutil.copyfile(src / "up.cpp", work / "up.cpp")
     compile_kernel(str(work / "up.cpp"), [], "up100.o")
-    for line in (configs / "moe.sha256").read_text().splitlines():
-        digest, path = line.split()
-        check(out / path, digest)
 
 
 def cann_devlib(root):
     # Prefer CANN's native symlink. Some images only provide the machine-specific path.
-    for path in (root / "devlib", root / f"{platform.machine()}-linux" / "devlib"):
+    machine = platform.machine()
+    native = {"arm64": "aarch64", "amd64": "x86_64"}.get(machine, machine)
+    for path in (root / "devlib", root / f"{native}-linux" / "devlib", root / f"{machine}-linux" / "devlib"):
         if path.is_dir():
             return path
     raise FileNotFoundError(f"Missing native CANN devlib under {root}")
 
 
-def build_gdn(name, stem, source, headers):
+def build_gdn(name, source, headers):
+    from layout import gdn_inputs
+    stem, script = gdn_inputs(base, Path(os.environ["GDN_VENDOR"]), configs / manifest, name)
     src = work / 'src' / name
     shutil.copytree(binary / 'src' / name, src)
     for rel in headers:
         shutil.copyfile(repo / 'csrc' / source / name / 'op_kernel' / rel, src / 'op_kernel' / rel)
-    script, = [p for p in (binary / 'gen').glob('*-'+name+'-*.sh') if stem in p.read_text()]
     dest = work / 'bin' / name
     dest.mkdir(parents=True)
     env = dict(os.environ, HI_PYTHON='python3', TILINGKEY_PAR_COMPILE='1', BIN_FILENAME_HASHED='1',
@@ -124,22 +122,42 @@ def build_gdn(name, stem, source, headers):
 
 
 if __name__ == '__main__':
+    base = Path(os.environ["ASCEND_BUILD"])
+    binary = base / "binary/ascend310p"
+    manifest = "artifacts-release.sha256" if os.getenv("BUILD_RELEASE") == "1" else "artifacts.sha256"
     os.chdir(work)
     if os.getenv("BUILD_RELEASE") == "1":
         from release import prepare
-        prepare(Path("/upstream"), Path("/vllm-workspace/vllm-ascend/vllm_ascend"), out / "ascend")
+        prepare(Path("/upstream"), Path(os.environ["ASCEND_PACKAGE"]), out / "ascend")
     prepare_model()
     shutil.copytree('/hc', out / 'hc')
     build_hc()
     if os.getenv("BUILD_MOE") == "1":
         build_moe()
     shutil.copytree(binary/'src/ascendc/common', work/'src/ascendc/common')
-    build_gdn('chunk_fwd_o_vllm', 'ChunkFwdOVllm_18ccd6fd68d0f13e24d81b6b45b8ea53', 'moe',
+    build_gdn('chunk_fwd_o_vllm', 'moe',
               ['arch20/gemm/kernel/gdn_fwd_o_kernel.hpp',
                'arch20/epilogue/block/block_epilogue_gdn_fwdo_qkmask.hpp'])
-    build_gdn('recurrent_gated_delta_rule_v310', 'RecurrentGatedDeltaRuleV310_6aff7d75e8b2117fc8ad1f974495c0d0',
-              'attention', ['recurrent_gated_delta_rule_v310.h'])
-    manifest = "artifacts-release.sha256" if os.getenv("BUILD_RELEASE") == "1" else "artifacts.sha256"
-    for line in (configs / manifest).read_text().splitlines():
-        digest, path = line.split()
-        check(out / path, digest)
+    build_gdn('recurrent_gated_delta_rule_v310', 'attention', ['recurrent_gated_delta_rule_v310.h'])
+    manifests = [manifest]
+    if os.getenv("BUILD_MOE") == "1":
+        manifests.append("moe.sha256")
+    for name in manifests:
+        if os.environ["BUILD_ARCH"] == "arm64":
+            from artifacts import verify_arm
+            template = configs / name
+            image = os.environ["BUILD_IMAGE"]
+            verify_arm(out, template, image, create=True)
+            if os.getenv("COMPARE_BUILD") == "1":
+                previous = Path("/first")
+                verify_arm(previous, template, image)
+                inventory = "arm64-" + name
+                first = (previous / inventory).read_text().splitlines()
+                second = (out / inventory).read_text().splitlines()
+                changed = [line.split()[1] for line in second if line not in first]
+                if changed:
+                    raise ValueError(f"ARM64 independent builds disagree: {', '.join(changed)}")
+        else:
+            for line in (configs / name).read_text().splitlines():
+                digest, path = line.split()
+                check(out / path, digest)

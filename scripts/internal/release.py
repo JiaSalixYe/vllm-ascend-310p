@@ -29,10 +29,10 @@ def tree_sha(root, paths):
     return digest.hexdigest()
 
 
-def verify(root, expected, paths=None):
+def verify(root, expected, paths=None, *, stage="package"):
     actual = tree_sha(root, files(root) if paths is None else paths)
     if actual != expected:
-        raise ValueError(f"Unexpected {root.name} tree SHA256 {actual}")
+        raise ValueError(f"{stage} SHA256 mismatch: expected {expected}, found {actual}")
 
 
 def from_image(rel):
@@ -42,8 +42,10 @@ def from_image(rel):
 
 def verify_package(root, installed=None):
     # A single package digest would reject the native extensions on other CPUs.
+    if not (root / "__init__.py").is_file():
+        raise ValueError("Missing release package entry ascend/__init__.py. Rebuild using QWEN4_IMAGE=release")
     paths = list(files(root))
-    verify(root, FRONTEND_SHA, (p for p in paths if not from_image(p)))
+    verify(root, FRONTEND_SHA, (p for p in paths if not from_image(p)), stage="release Python frontend")
     if platform.machine() in ("x86_64", "amd64"):
         verify(root, AMD64_PACKAGE_SHA)
     if installed is not None:
@@ -52,7 +54,7 @@ def verify_package(root, installed=None):
         original = [p for p in files(installed, image=True) if from_image(p)]
         if not any(p.name.startswith("vllm_ascend_C.") and p.suffix == ".so" for p in original):
             raise ValueError("Missing vLLM-Ascend extension in release image")
-        verify(root, tree_sha(installed, original), native)
+        verify(root, tree_sha(installed, original), native, stage="release native extensions")
 
 
 def prepare(source, installed, dest):
@@ -61,7 +63,7 @@ def prepare(source, installed, dest):
         if rel.suffix in (".py", ".yaml"):
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / rel, dest / rel)
-    verify(dest, SOURCE_SHA)
+    verify(dest, SOURCE_SHA, stage="VLLM_ASCEND_SRC Python/YAML")
     for name in ("_build_info.py", "_version.py"):
         shutil.copyfile(installed / name, dest / name)
     for lib in installed.glob("*.so"):
@@ -80,4 +82,7 @@ def prepare(source, installed, dest):
 
 
 if __name__ == "__main__":
-    verify_package(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)
+    try:
+        verify_package(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) == 3 else None)
+    except (ValueError, OSError) as error:
+        sys.exit(f"Release package check: {error}")

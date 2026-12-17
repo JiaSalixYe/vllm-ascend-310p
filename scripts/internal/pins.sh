@@ -9,8 +9,8 @@ esac
 export DOCKER_DEFAULT_PLATFORM="linux/$arch"
 profile_name=${QWEN4_IMAGE-main}
 case "$profile_name" in
-  main) index_key=image_id; child_key=${arch}_manifest ;;
-  release) index_key=index; child_key=$arch ;;
+  main) index_key=image_id; child_key=${arch}_manifest; template="$PWD/configs/artifacts.sha256" ;;
+  release) index_key=index; child_key=$arch; template="$PWD/configs/artifacts-release.sha256" ;;
   *) echo "QWEN4_IMAGE must be main or release" >&2; exit 2 ;;
 esac
 index=$(awk -F'"' -v key="$index_key" '$1 ~ ("^" key " *=") {print $2}' versions.toml)
@@ -32,30 +32,31 @@ check_pinned_image() {
     echo "Check Docker access and load the native linux/$arch image $image_ref. See docs/deployment.md" >&2
     exit 1
   fi
-  docker run -i --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges -v "$PWD/versions.toml:/versions.toml:ro" \
-  --entrypoint python3 "$image" -IB - "$image" "$profile_name" "$arch" <<'PY'
-import subprocess
-import sys
-import tomllib
+  # Keep the image's PYTHONPATH, matching the CLI. -P excludes the probe's directory.
+  local result
+  local -a paths
+  result=$(docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges -e HOME=/tmp -v "$PWD/versions.toml:/versions.toml:ro" \
+    -v "$template:/pinned-artifacts.sha256:ro" -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
+    -BP /layout.py discover "$profile_name" "$arch" "$image") || return 1
+  mapfile -t paths <<< "$result"
+  if [[ ${#paths[@]} != 4 || ${paths[0]} != /*/vllm || ${paths[1]} != /*/vllm_ascend ||
+        ${paths[2]} != /*/csrc/build ||
+        ${paths[3]} != "${paths[1]}"/_cann_ops_custom/*/kernel/ascend310p || $result == *:* ]]; then
+    echo "Invalid package paths returned by the image probe" >&2
+    return 1
+  fi
+  vllm_pkg=${paths[0]}
+  ascend_pkg=${paths[1]}
+  ascend_build=${paths[2]}
+  vendor=${paths[3]}
+}
 
-with open("/versions.toml", "rb") as f:
-    pins = tomllib.load(f)
-docker = pins["docker"]
-release = sys.argv[2] == "release"
-arch = sys.argv[3]
-digests = ((pins["release"]["index"], pins["release"][arch]) if release
-           else (docker["image_id"], docker[f"{arch}_manifest"]))
-if sys.argv[1] not in (*digests, *(docker["repository"] + "@" + d for d in digests)):
-    sys.exit("Docker image ID mismatch")
-for name in ("vllm-ascend", "vllm"):
-    path = "/vllm-workspace/" + name
-    actual = subprocess.check_output(
-        ["git", "-C", path, "-c", "safe.directory=" + path, "rev-parse", "HEAD"], text=True
-    ).strip()
-    expected = pins["release"]["ascend_commit"] if release and name == "vllm-ascend" else pins[name]["commit"]
-    if actual != expected:
-        sys.exit(f"{name}: expected {expected}, found {actual}")
-    print(name, actual, file=sys.stderr)
-PY
+check_files() {
+  local label=$1 root=$2 manifest=$3
+  # verify_outputs captures stdout to obtain the selected manifest path.
+  (cd "$root" && sha256sum --strict --quiet -c "$manifest") >&2 || {
+    echo "$label: checksum failed (${manifest##*/}). Check the files listed above before continuing." >&2
+    return 1
+  }
 }

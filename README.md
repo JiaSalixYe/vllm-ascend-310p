@@ -16,7 +16,7 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 |---|---|---|
 | x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
 | [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
-| [ARM64](docs/deployment.md#主机架构) | Native image selected automatically. Rebuild on the target host. | Experimental. Architecture selection and checks were simulated. No ARM hardware run yet |
+| [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | Experimental. Architecture selection and checks were simulated. No ARM hardware run yet |
 | [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation and supply pinned upstream sources | Build and preflight passed on x86-64. The two-chip inference regression predates the latest GDN fix |
 
 ### Quick start

@@ -16,7 +16,7 @@
 |---|---|---|
 | x86-64 双芯 | 默认 TP2 专用路径，P96 | 默认镜像已实测推理与性能 |
 | [通用多芯](docs/deployment.md#multi-chip) | 设 `QWEN4_TP=4`、`8` 或 `16`，按芯片数计算 | 两套镜像均通过离线预检。实机仅测过 `QWEN4_PATH=generic` 强制通用 TP2 |
-| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，须在目标机重新构建 | 实验性。已模拟架构选择与校验，未经 ARM 实机验证 |
+| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | 实验性。已模拟架构选择与校验，未经 ARM 实机验证 |
 | [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | 准备前执行 `export QWEN4_IMAGE=release`，另备固定版本的上游源码 | x86-64 已构建并通过预检，双芯推理回归在最近一次 GDN 修复前完成 |
 
 ### 快速开始

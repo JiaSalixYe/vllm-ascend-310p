@@ -88,22 +88,30 @@ fi
 model=$(realpath -e -- "$1")
 cd "$(dirname "$0")/.."
 configs="$PWD/configs"
-if [[ ${QWEN4_IMAGE-main} == release ]]; then
+source scripts/internal/pins.sh
+if [[ $profile_name == release ]]; then
   [[ $prefill != p101 ]] || { echo "P101 requires QWEN4_IMAGE=main" >&2; exit 2; }
-  artifacts="$configs/artifacts-release.sha256"
   out=$(realpath -e build/qwen4-release)
   python3 -B scripts/internal/release.py "$out/ascend"
 else
-  artifacts="$configs/artifacts.sha256"
   out=$(realpath -e build/qwen4-current)
 fi
-sha256sum --strict --quiet -c configs/overlay.sha256
-base=/vllm-workspace/vllm-ascend
-vendor="$base/vllm_ascend/_cann_ops_custom/vendors/custom_transformer/op_impl/ai_core/tbe/kernel/ascend310p"
-(cd "$model" && sha256sum --strict --quiet -c "$configs/model.sha256")
-(cd "$out" && sha256sum --strict --quiet -c "$artifacts")
+check_files "Overlay sources" . "$configs/overlay.sha256"
+check_files "Kernel sources" . "$configs/kernels.sha256"
+check_files "Model metadata" "$model" "$configs/model.sha256"
+verify_outputs() {
+  if [[ $arch == arm64 ]]; then
+    python3 -B scripts/internal/artifacts.py "$out" "$1" "$child" || return 1
+    echo "$out/arm64-${1##*/}"
+  else
+    check_files "Compiled artifacts ($profile_name/$arch)" "$out" "$1" || return 1
+    echo "$1"
+  fi
+}
+artifacts=$(verify_outputs "$template")
+moe="$configs/moe.sha256"
 if [[ $prefill == p101 ]]; then
-  (cd "$out" && sha256sum --strict --quiet -c "$configs/moe.sha256") ||
+  moe=$(verify_outputs "$moe") ||
     { echo "P101 requires a build with CANN_OPS_TRANSFORMER. See docs/deployment.md" >&2; exit 1; }
 fi
 checks=(--size-only --tp "$tp")
@@ -120,15 +128,16 @@ fi
 if [[ $path == generic ]]; then
   echo "Experimental generic TP$tp: $mode, length=$length, batch=$batch, sequences=$seqs, blocks=$blocks. Check host RAM, idle devices and HCCL connectivity." >&2
 fi
-mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$configs/moe.sha256:/qwen4-moe.sha256:ro"
+check_pinned_image
+mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$moe:/qwen4-moe.sha256:ro"
         -v "$model:/models:ro" -v "$out/hc:/hc:ro"
-        -v "$out/model.py:/vllm-workspace/vllm/vllm/models/qwen4_exp/amd/model.py:ro")
-if [[ ${QWEN4_IMAGE-main} == release ]]; then
-  mounts+=(-v "$out/ascend:$base/vllm_ascend:ro")
+        -v "$out/model.py:$vllm_pkg/models/qwen4_exp/amd/model.py:ro")
+if [[ $profile_name == release ]]; then
+  mounts+=(-v "$out/ascend:$ascend_pkg:ro")
 fi
 while read -r rel; do
   test -e "$PWD/$rel"
-  mounts+=(-v "$PWD/$rel:$base/$rel:ro")
+  mounts+=(-v "$PWD/$rel:$ascend_pkg/${rel#vllm_ascend/}:ro")
 done < "$configs/mounts.txt"
 # Mount only the GDN files covered by the checksum manifest.
 while read -r digest rel; do
@@ -136,15 +145,13 @@ while read -r digest rel; do
     chunk_fwd_o_vllm/*|recurrent_gated_delta_rule_v310/*)
       mounts+=(-v "$out/$rel:$vendor/$rel:ro") ;;
   esac
-done < "$artifacts"
-source scripts/internal/pins.sh
-check_pinned_image
+done < "$template"
 if [[ $profile_name == release ]]; then
   # Check native extensions before the overlay hides the image's original package.
   docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
     --security-opt no-new-privileges -v "$out/ascend:/staged:ro" \
     -v "$PWD/scripts/internal/release.py:/verify.py:ro" --entrypoint python3 "$image" \
-    -IB /verify.py /staged "$base/vllm_ascend"
+    -IB /verify.py /staged "$ascend_pkg"
 fi
 params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
@@ -162,22 +169,14 @@ args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
       --no-async-scheduling --max-num-seqs "$seqs" --gpu-memory-utilization 0.92 --served-model-name qwen4
       --trust-remote-code --quantization ascend --language-model-only --no-enable-prefix-caching
       --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}')
+# Check actual Python resolution with all binds in place before allowing the
+# Ascend runtime, including when the operator starts without a prior --check.
+docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
+  --security-opt no-new-privileges -e HOME=/tmp "${mounts[@]}" \
+  -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
+  -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name"
 if [[ ${2:-} == --check ]]; then
   docker image inspect "$image" --format '{{.Id}}'
-  if [[ $profile_name == release ]]; then
-    # Exercise nested read-only binds with the ordinary runtime before touching an NPU.
-    docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
-      --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$image" -IB -c '
-from importlib.util import find_spec
-from pathlib import Path
-import sys
-package = Path(sys.argv[1]) / "vllm_ascend"
-if Path(find_spec("vllm_ascend").origin) != package / "__init__.py":
-    sys.exit("Unexpected Ascend module path")
-for path in package.rglob("*.py"):
-    compile(path.read_bytes(), str(path), "exec")
-' "$base"
-  fi
   echo "Local files checked. No devices started."
   exit
 fi

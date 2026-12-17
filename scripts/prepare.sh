@@ -19,7 +19,7 @@ check_pinned_image
 echo "Image and upstream revisions OK"
 if [[ $1 == --image-only ]]; then exit 0; fi
 sums="$PWD/configs/model.sha256"
-(cd "$model" && sha256sum --strict --quiet -c "$sums")
+check_files "Model metadata" "$model" "$sums"
 python3 scripts/internal/weights.py "$model"
 scripts/build.sh
 scripts/check_cpu.sh

@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Locate packages in the native image without importing the Ascend backend."""
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+from urllib.parse import unquote, urlsplit
+
+
+def package_dir(module):
+    spec = importlib.util.find_spec(module)
+    if spec is None or not spec.origin:
+        reason = "not found" if spec is None else "no __init__.py (namespace package)"
+        raise ValueError(f"{module}: {reason}. Check the image, Python installation and PYTHONPATH")
+    init = Path(spec.origin).resolve(strict=True)
+    if init.name != "__init__.py" or not init.is_file() or init.parent.name != module:
+        raise ValueError(f"{module}: unexpected package origin {init}")
+    return init.parent
+
+
+def checkout(name, package, expected):
+    # Editable installs may live in a src/ tree. For a wheel, look for the
+    # corresponding local source checkout, still required for generated kernels.
+    candidates = list(package.parents)
+    try:
+        metadata = importlib.metadata.distribution(name).read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
+        metadata = None
+    if metadata:
+        url = urlsplit(json.loads(metadata)["url"])
+        if url.scheme == "file":
+            candidates.append(Path(unquote(url.path)))
+    candidates.append(Path("/vllm-workspace") / name)  # legacy build tree
+    for path in candidates:
+        if not (path / ".git").exists():
+            continue
+        actual = subprocess.check_output(
+            ["git", "-C", str(path), "-c", f"safe.directory={path}", "rev-parse", "HEAD"], text=True
+        ).strip()
+        if actual != expected:
+            raise ValueError(f"{name}: expected {expected}, found {actual}")
+        print(name, actual, package, file=sys.stderr)
+        return path
+    raise ValueError(f"{name}: missing Git checkout for {package}. Use the pinned image with build sources")
+
+
+def kernel_dir(ascend):
+    # A package may include multiple OPP vendors. Only use the one supplying
+    # both GDN kernels. Never mount a replacement at an unused guessed path.
+    kernels = ("chunk_fwd_o_vllm", "recurrent_gated_delta_rule_v310")
+    paths = [p for p in (ascend / "_cann_ops_custom").glob("vendors/*/**/kernel/ascend310p")
+             if all((p / name).is_dir() for name in kernels)]
+    if len(paths) != 1:
+        raise ValueError(f"Expected one 310P GDN kernel directory under {ascend}, found {len(paths)}")
+    return paths[0]
+
+
+def gdn_inputs(build, vendor, template, name):
+    # The image can contain several variants of the same operator. Compile
+    # only the ABI named by this profile's checked-in artifact list.
+    entries = [Path(line.split()[1]) for line in template.read_text().splitlines()]
+    files = [p for p in entries if p.parent == Path(name)]
+    if (len(files) != 2 or {p.suffix for p in files} != {".o", ".json"}
+            or files[0].stem != files[1].stem):
+        raise ValueError(f"{template.name}: expected a matching GDN object and metadata pair for {name}")
+    for rel in files:
+        if not (vendor / rel).is_file():
+            raise ValueError(f"Missing image GDN mount target: {rel}")
+    stem = files[0].stem
+    gen = build / "binary/ascend310p/gen"
+    scripts = [p for p in gen.glob(f"*-{name}-*.sh") if stem in p.read_text()]
+    if len(scripts) != 1:
+        raise ValueError(f"Expected one GDN build script for {stem}, found {len(scripts)} in {gen}")
+    return stem, scripts[0]
+
+
+def discover(pins, profile, arch, image):
+    docker = pins["docker"]
+    release = profile == "release"
+    digests = ((pins["release"]["index"], pins["release"][arch]) if release
+               else (docker["image_id"], docker[f"{arch}_manifest"]))
+    if image not in (*digests, *(docker["repository"] + "@" + d for d in digests)):
+        raise ValueError("Docker image ID mismatch")
+    vllm, ascend = package_dir("vllm"), package_dir("vllm_ascend")
+    checkout("vllm", vllm, pins["vllm"]["commit"])
+    commit = pins["release"]["ascend_commit"] if release else pins["vllm-ascend"]["commit"]
+    build = checkout("vllm-ascend", ascend, commit) / "csrc/build"
+    if not (build / "binary/ascend310p/gen").is_dir():
+        raise ValueError(f"Missing 310P compiler inputs under {build}")
+    vendor = kernel_dir(ascend)
+    for name in ("chunk_fwd_o_vllm", "recurrent_gated_delta_rule_v310"):
+        gdn_inputs(build, vendor, Path("/pinned-artifacts.sha256"), name)
+    return vllm, ascend, build, vendor
+
+
+def check_mounts(vllm, ascend, profile):
+    for module, expected in (("vllm", vllm), ("vllm_ascend", ascend)):
+        actual = package_dir(module)
+        if actual != expected:
+            raise ValueError(f"{module}: expected mount at {expected}, Python found {actual}")
+    model = vllm / "models/qwen4_exp/amd/model.py"
+    if not model.is_file():
+        raise ValueError(f"Missing model mount: {model}")
+    vendor = kernel_dir(ascend)
+    for line in Path("/qwen4-artifacts.sha256").read_text().splitlines():
+        expected, rel = line.split()
+        if rel.startswith(("chunk_fwd_o_vllm/", "recurrent_gated_delta_rule_v310/")):
+            path = vendor / rel
+        elif rel == "model.py":
+            path = model
+        else:
+            path = Path("/") / rel
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"Wrong mounted artifact: {rel}")
+    if profile == "release":
+        for path in ascend.rglob("*.py"):
+            compile(path.read_bytes(), str(path), "exec")
+
+
+if __name__ == "__main__":
+    import tomllib
+
+    try:
+        if sys.argv[1] == "discover":
+            with open("/versions.toml", "rb") as f:
+                print(*discover(tomllib.load(f), *sys.argv[2:]), sep="\n")
+        else:
+            check_mounts(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Image layout ({sys.argv[1]}): {error}")
