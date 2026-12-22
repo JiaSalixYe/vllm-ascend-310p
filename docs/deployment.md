@@ -9,11 +9,30 @@
 | 你的环境 | 准备前的选择 |
 |---|---|
 | x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。另有[通用路径实测配置](#generic-tp2-test) |
-| 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，首次准备时自动获取源码，也可以[手动下载](#release-source)。支持 MTP K=1 |
+| 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，首次准备时自动获取源码，也可以[手动下载](#release-source)。默认 MTP K=1，多步草稿请选[通用路径](#multi-chip) |
 | [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。release 已在 ARM64 虚拟机中进行无卡验证，尚未验证 ARM 实机推理 |
 | [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
 
 架构、镜像、芯片数分别选择。ARM64 和多芯通用路径均为实验性适配。启动前先通过离线检查，启动后再从宿主机[验证接口](#验证接口与停止)。实测范围和已知限制见[验证记录](performance.md)。
+
+### 从上一版升级
+
+先停掉自己启动的旧服务，确认工作目录没有待处理的本地改动。沿用原有镜像和权重，在仓库根目录打开新终端，设置 `MODEL_DIR`，按需设置 `QWEN4_IMAGE=release`。以下命令适用于已检出本分支的用户。
+
+```bash
+git pull --ff-only
+./scripts/prepare.sh "$MODEL_DIR"
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+先按[原有芯片数和调度配置](#scheduling)启动，保留默认 K=1、关闭 EP 和前缀缓存，核对[新的 PLE 索引](#ple-indices)和[问答结果](#验证接口与停止)。确认这组配置可用后，再单独改变一项。旧版输出可能随索引修复而变化。
+
+| 想测试的功能 | 启动时设置 | 注意事项 |
+|---|---|---|
+| [多步 MTP](#解码模式) | `QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2` | K=2～7 均为实验选项。增加 K 不一定加速。 |
+| [专家并行](#generic-ep) | `QWEN4_EP=1 QWEN4_MODE=graph` | 不设置 `QWEN4_MTP_*`。EP 与 MTP 暂不可同时使用。 |
+| [前缀缓存](#generic-prefix) | `QWEN4_PREFIX_CACHING=1 QWEN4_MODE=eager` | 先验证相同前缀命中与不同请求隔离。 |
+| [通信诊断](#单独检查多芯通信) | 停服后执行 `./scripts/bench_hccl.sh 0,1` | 设备号按实际情况替换，只在设备空闲时执行。 |
 
 ## 版本和容量
 
@@ -31,6 +50,8 @@
 | vLLM Ascend | 0.30.0.post2.dev288+g7cb14fdba，基线 [7cb14fdba](https://github.com/vllm-project/vllm-ascend/commit/7cb14fdbae7449748fa7023c9074bc6b2cf5ac9a) |
 
 这是复现记录。其他 CPU、系统、驱动组合没有逐一验证。宿主机需要本地 Docker Engine 及访问权限，远程 Docker 上下文无法直接读取本地挂载目录。容器内的 torch 通过 torch-npu 使用设备，不要单独升级。
+
+Docker 的 CPU 配额会按本机可用逻辑 CPU 数下调。服务最多用 8 核，编译、离线测试和 release 导入检查最多用 2 核，独立通信测试最多用 TP 加 1 核。脚本通过 `nproc` 读取可用核数，读取失败时按 1 核处理。这些是使用上限。调小配额不改变芯片数，也不会把模型算子转给 CPU。
 
 1. 在 Ubuntu 上准备命令行工具。若缺少工具，可执行 `sudo apt-get install git python3 python3-venv python3-pip coreutils tar`。按 [Docker Engine 安装指南](https://docs.docker.com/engine/install/ubuntu/)准备 Docker。
 2. 在[昇腾软件下载中心](https://www.hiascend.com/hardware/firmware-drivers/community)按实际板卡和系统选择配套驱动、固件。按厂商说明安装并完成所需重启。已正常运行的机器先核对版本。
@@ -114,11 +135,17 @@ nightly 标签会变动。请优先使用 `./scripts/prepare.sh --image-ref` 打
 
 本次直接从 Quay 获取的 amd64 镜像使用 Ubuntu 22.04.5、CANN Toolkit 9.3.0.P031 和 vLLM-Ascend 0.34.0rc2.dev165+g7e13ee90c。Python、torch、torch-npu、transformers 和 vLLM 版本同上表。仅提供基础内核，P101 仍需默认镜像。已有旧构建的用户升级后须重新准备，两个版本各自使用完整校验清单。
 
-**验证范围**　x86-64 已完成离线构建。两套镜像各通过 35 项 CPU 测试、TP2/4/8 多进程 CPU 测试及 TP2/4/8/16 挂载预检。最近一次 GDN 尾块修复前，在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2，两组均启用目标模型 ACLGraph 和 MTP K=1。12 个请求均通过各自的回归检查（其中 7 个边界样例只检查一致性和重复），259 个输出 Token ID 和逐步 Top-5 对数概率一致。修复后尚未用 release 重跑双芯推理，详见[验证记录](performance.md)。
+**验证范围**　x86-64 已完成离线构建。此前在 Atlas 300I Duo 上用此镜像分别跑过专用和通用 TP2 的 K=1 对照，详见[历史验证记录](performance.md)。
+
+2026-12-22 在同一型号的 x86-64 双芯环境中用 `f5a9e108731e` 重测通用 TP2，K=3、上下文上限 3072、Prefill 分块 1024、最大并发 4，设置 `QWEN4_MTP_DRAFT=graph`、`QWEN4_MTP_QSA=batch`、`QWEN4_MTP_ROUTER=rowwise`、`QWEN4_GDN_ALIGN=tail` 和 `QWEN4_BATCH_MODE=stable`。单请求实际回放了目标和草稿图，多请求由 Eager 执行。9 条在窗口末尾结束的请求共 396 个输出 token，与默认镜像的 K=2 对照逐步 ID 和 Top5 对数概率相同。短题和长文两组四并发也均与各自串行结果一致。可用[精度脚本](../tests/accuracy/README.md)的 `mtp-tail`、`concurrent` 和 `mtp-overlap` 复核。这组结果只覆盖上述快照和用例。
 
 **ARM64 无卡环境**　QEMU 虚拟机运行 Linux 5.15.0-208-generic、Docker 29.1.3、overlayfs 和 runc。首选 ARM64 镜像内为 CANN 9.3.0.P031、Python 3.12.13、torch 2.13.0+cpu、torch-npu 2.13.0.post1+dev20261216、transformers 5.19.0、vLLM 0.34.0+empty 和 vLLM-Ascend 0.34.0rc2.dev199+g5ff8a733c。
 
 使用上述 ARM64 镜像从空构建目录执行 `prepare.sh --offline`，21 个权重分片、两轮独立编译、35 项 CPU 测试和 TP2/4/8/16 容器挂载检查通过。测试进程检测到转置矩阵乘法异常，自动关闭了 MKLDNN。TP2 的 CPU/Gloo 测试也通过。另用只缺少 `ascend/__init__.py` 的副本运行 `serve.sh --check`，重建后入口文件与固定源码逐字节相同，再次检查不会重复编译。真实 ARM 主机上的 NPU 推理仍待验证。
+
+以下是历史测试，当前版本已经禁止 EP 和 MTP 同时开启。2026-12-22 复用上述 ARM64 构建产物，加载覆盖清单 `953c166be915`，默认 TP2 和通用 TP2/4/8/16 的 `--check` 均通过。通用组同时设置 K=2、目标图、草稿图、EP、前缀缓存、最大长度 65536 和并发上限 4，检查了版本、文件完整性与容器内插件入口。另通过 72 项 CPU 测试、`--cache` 和 2、4、8、16 进程 Gloo 测试。虚拟机没有挂载 NPU，未在 ARM 上启动推理服务或验证 HCCL。
+
+随后用覆盖清单 `b3408357186a` 跑了 73 项 CPU 测试，全部通过。通用 TP2 的 Eager 和通用 TP8 的组合配置也通过了 `--check`。在同一虚拟机里另用独立脚本读取指定 W8A8 分片，调用固定版 vLLM 的 PLE 整数生成和加载函数。启用 [`exact`](#ple-indices) 后，35 个查表参数与原始模型相同。这项检查没有加载整张嵌入表。
 
 **已有镜像和权重时**，在仓库根目录执行 `export QWEN4_IMAGE=release`，清除之前设置的 `CANN_OPS_TRANSFORMER`，然后直接进行[准备](#编译与离线检查)。每次开新终端都要重新选择 release。无需手动创建 `__init__.py`。
 
@@ -264,7 +291,7 @@ du -sh "$MODEL_DIR"
 ./scripts/prepare.sh "$MODEL_DIR"
 ```
 
-**通过标准**　看到 `Verified shard 21/21`、35 个 CPU 测试通过和最后一行 `Preparation passed`。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
+**通过标准**　权重校验显示 `Verified shard 21/21`，CPU 测试返回 `OK`，最后一行以 `Preparation passed` 开头。首次及重新准备时逐字节读取约 79 GiB，耗时取决于磁盘和 CPU。失败会中止，请勿直接启动。
 
 ### 只做无卡验收
 
@@ -325,6 +352,79 @@ scripts/serve.sh "$MODEL_DIR"
 
 切换模式前停止已有服务，检查两芯空闲。对照组启动命令为 `QWEN4_PREFILL=p96-base scripts/serve.sh "$MODEL_DIR"`。复测后重启默认服务即可恢复。本轮默认镜像只复测了 P96 的性能。对照结果见[验证记录](performance.md)。
 
+<a id="ple-indices"></a>
+### 核对 PLE 查表精度
+
+PLE 根据相邻几个 token 选择嵌入表里的行。指定的 W8A8 权重把 35 个决定行号的整数存成了 BF16。和同型号原始权重对照，34 个数丢失了低位。例如 16 个不同的表长变成了同一个数。使用这些值时，每个头最多只能选到 153 个不同的行。这会改变模型输入特征，即使两次运行输出完全相同，也值得和原始索引对照。
+
+| `QWEN4_PLE_INDICES` | 启动时如何处理 |
+|---|---|
+| `exact` | 默认。专用 TP2 和通用路径都按固定版本 vLLM 和模型配置重建这 35 个整数，核对表长及权重中的舍入值后，再交给原加载器。 |
+| `checkpoint` | 仅用于复现历史结果。沿用权重里丢失精度的数值，启动脚本会提示警告。 |
+
+升级后若曾显式设置过旧模式，请执行 `unset QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP` 并重启服务。只修改运行中的终端变量不会更新已经加载的表。更换索引后请重新生成自己的回归基准。
+
+**读取速度与行号精度可以分开设置。** 如果生成时读盘多，先用默认值。若要排查文件系统兼容性或比较性能，保持 `QWEN4_PLE_INDICES=exact`，只切换下表中的读取方式。
+
+| `QWEN4_PLE_LOOKUP` | 小批量查表方式 |
+|---|---|
+| `prefetch` | 默认。行号确定后，先提示操作系统预读本进程需要的行，再从只读映射取值。系统不支持预读或拒绝请求时自动改用 `mapped`。 |
+| `mapped` | 复用分片的只读视图，把本进程负责的行复制到小缓冲区后一次转换类型。不开预读。 |
+| `legacy` | 沿用之前逐个分片取行和转换的实现。可用于对照，仍然使用正确索引。 |
+
+例如，保留精确行号并关闭预读，运行 `QWEN4_PLE_LOOKUP=mapped scripts/serve.sh "$MODEL_DIR"`。只有一次查表不超过 128 个行号时才使用上述优化，在当前模型上相当于最多 8 个 token。更大的批次仍走原来的批量读取。预读使用已有主机文件缓存，不增加工作线程或常驻显存。存储设备、文件系统和可用内存都会影响收益。
+
+无需额外下载浮点模型，不改权重文件。每个进程加载完成后会读回实际参与查表的三个缓冲区，核对整数类型和全部 35 个值。每个 TP 进程都应出现 `QWEN4_PLE_INDICES exact (3 validated buffers)`。`--check` 只检查部署文件，执行推理服务才会加载这三组数据。若报缺项、重复或数值不符，请核对模型版本、配置和分片，勿绕过校验。
+
+**可选的短题对照。** 在只设置了镜像和模型目录的新终端里，使用以下两条命令中的一条。每次测试后停服并确认芯片已释放，再换另一条。两组都使用通用 TP2、Eager、关闭 MTP、EP 和前缀缓存。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=eager QWEN4_PLE_INDICES=checkpoint scripts/serve.sh "$MODEL_DIR"
+QWEN4_PATH=generic QWEN4_MODE=eager QWEN4_PLE_INDICES=exact scripts/serve.sh "$MODEL_DIR"
+```
+
+服务就绪后，在另一终端分别运行 `python3 -B -m tests.accuracy run objective --profile generic --allow-inference`。记下两次输出的报告文件名，用[离线比较](../tests/accuracy/README.md#离线比较两份报告)查看 66 道不同题中哪些计分项提高或下降。切换索引后生成 ID 和候选概率可能改变，即使答题分数提高，严格比较仍可能返回非零。
+
+**双芯短题对照**　2026-12-22 在默认 x86-64 主镜像、Atlas 300I Duo、Qwen4-35B-A3B W8A8 上实测。源码为基于 `98f07d3b8078858cebb2b88afc6cd00166603b79` 的本地工作树，覆盖清单摘要前缀分别为 `b3408357186a` 和 `e7c4940739c8`。后者增加了加载后的读回校验。两组各自复现了先前同索引的 72 次请求，生成 ID 和返回的 Top-5 对数概率均一致。要复现实测的分块和调度方式，在上面的启动命令前设置以下参数。主机内存限额 13 GiB 是本次短题测试配置，长文和其他机器请按实际余量调整。
+
+```bash
+export QWEN4_TP=2 QWEN4_MAX_MODEL_LEN=65536 QWEN4_MAX_NUM_BATCHED_TOKENS=1024
+export QWEN4_MAX_NUM_SEQS=4 QWEN4_NUM_GPU_BLOCKS=192 QWEN4_HOST_MEMORY_GIB=13
+export QWEN4_BATCH_MODE=stable QWEN4_GDN_ALIGN=tail QWEN4_QSA_METADATA=native
+export QWEN4_EP=0 QWEN4_PREFIX_CACHING=0
+```
+
+下表使用温度 0、种子 310、串行请求，每题关闭思考、最多生成 40 个 token。原题中 6 次复问只检查稳定性。最终整数按[保守的算式校验规则](../tests/accuracy/README.md)统计，无法解析或被截断的回答不计分。评分规则在复核输出时完善，两组都用同一版规则重算。扩展题是同类合成题，不能据此估算通用模型能力。
+
+| 题组 | PLE 索引 | 仅输出正确整数 | 全文只有一个整数且正确 | 最终整数正确 |
+|---|---|---:|---:|---:|
+| 原题 | checkpoint | 38/66 | 47/66 | 51/66 |
+| 原题 | exact | 33/66 | 37/66 | 53/66 |
+| 扩展题 | checkpoint | 122/192 | 129/192 | 148/192 |
+| 扩展题 | exact | 132/192 | 134/192 | 156/192 |
+
+原题有 15 道从“只有一个正确整数”变为不符合这一要求，其中 11 道写出了正确算式，另 4 道确实答错。动态 W8A8 配方排除了 PLE 层，现有材料无法证明量化时使用了哪套索引。重建值与原始模型逐项相同，不代表整模输出应与浮点模型完全一致。
+
+**需要模型算数或判断代码输出时**，先试低强度思考，给生成留出足够空间。若沿用前文的连通性示例，请把整个 `chat_template_kwargs` 换掉，同时设置 `enable_thinking=false` 和 `reasoning_effort=low` 会冲突。可直接用下面的请求测试，预期最终答案为 45。
+
+```bash
+curl --noproxy '*' -fsS http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4","messages":[{"role":"user","content":"执行下列 Python 代码会打印哪个整数？只输出整数。\nprint(sum(range(5, 15, 2)))"}],"temperature":0,"seed":310,"max_tokens":512,"chat_template_kwargs":{"reasoning_effort":"low"}}'
+```
+
+复测原题用 `python3 -B -m tests.accuracy run objective --reasoning-effort low --profile generic --allow-inference`。脚本只给思考结束后的回答判分。思考过程也会占用生成预算，耗时可能增加。不要直接与关闭思考时的报告做逐 token 比较。
+
+在相同服务配置下，使用 `low` 和 512 个 token 的生成上限时，**两套索引都严格答对了 66/66 道原题**。各自 6 次复问的生成 ID 和 Top-5 对数概率与首次回答完全一致，所有请求自然结束。两组之间只有 30/72 次生成 ID 完全一致，直接比较整段输出仍会报告差异。那 4 道原先答错的题在聊天接口也都通过了。这组结果同时改变了思考模式和生成上限，无法单独归因于索引修复。
+
+扩展题只做了定向复测。使用 `exact` 时，原先严格失分的 60 道题在 `low` 下全部严格答对。其中 32 道 Python 求和题使用聊天接口，上限 256 个 token，另 28 道使用测试脚本的生成接口，上限 512 个 token。没有在此配置下重测全部 192 道题。两组共同复查了 17 道至少一组最终整数未通过的非求和题，`checkpoint` 严格答对 16 道，`exact` 严格答对 17 道。
+
+**双芯复核。** 同日，同一工作树的 `e7c4940739c8` 清单下，专用 TP2 和通用 TP2 均开启 ACLGraph（FULL_DECODE_ONLY）与 MTP K=1。使用 `exact` 和 `low` 时，两条路径都严格答对上述 66 道原题，旧索引在相同设置下也全部通过。两种索引在 65,280 个输入 token 的长文中均找对了三个编号。没有在真实 TP8 上验证。
+
+该长文测试按编号内容计分，允许中英文逗号和分隔符旁的空格差异。恢复索引后，两条路径的 64K 回答均未逐字匹配旧格式。要求固定格式的应用应单独校验输出。
+
+PLE 会从主机映射的权重中读取行。恢复精确索引后访问的内存页更多，首次请求可能变慢。建议先在空闲主机观察内存和读盘情况，再逐步增加上下文。完成对照后请换回干净终端，避免实验参数持续生效。
+
 <a id="multi-chip"></a>
 ### 通用多芯路径（实验性）
 
@@ -335,7 +435,83 @@ scripts/serve.sh "$MODEL_DIR"
 | 双芯优化 | 2 | 图回放、MTP K=1、紧凑状态页 | 默认镜像已完成双芯性能对照 |
 | 通用 | 4、8、16，或显式指定 2 | 默认目标模型 Decode 图回放、MTP K=1、普通状态页，长度、分块和并发[可配置](#scheduling) | 默认镜像强制通用 TP2，当前版分别测过 64K 和四条短请求并发，第一轮测过 256K。四芯及以上仅做离线检查 |
 
-默认 `QWEN4_PATH=auto`。TP2 不改调度参数时使用专用优化。TP 大于 2 或显式设置下方任一调度参数时，自动走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径使用原生草稿输出层，草稿模型保持 eager，只有目标模型在解码时回放图。
+默认 `QWEN4_PATH=auto`。TP2 默认使用专用优化。TP 大于 2、MTP 的 K 大于 1、开启[专家并行](#generic-ep)、选择 `QWEN4_BATCH_MODE=stable` 或显式设置下方任一调度参数时，自动走通用路径。强制使用通用路径时请先清除专用模式变量。两条路径可以复用对应镜像的同一份基础构建。通用路径默认使用原生草稿输出层和 eager 草稿，只有目标模型在解码时回放图。
+
+<a id="hccl-bench"></a>
+#### 单独检查多芯通信
+
+准备好本地镜像和 Ascend Docker 运行时后，可以先运行 [HCCL 测试](../scripts/bench_hccl.sh)。无需权重、编译产物或 vLLM 服务。请先确认设备空闲，每次只执行一条命令，按实际设备编号调整。
+
+```bash
+./scripts/bench_hccl.sh 0,1
+./scripts/bench_hccl.sh 0,1,2,3
+./scripts/bench_hccl.sh 0,1,2,3,4,5,6,7
+```
+
+脚本沿用 `QWEN4_IMAGE` 的镜像选择，禁用拉取和容器网络。先通过 `npu-smi info` 检查健康、空闲、可用显存和温度（低于 80°C）。容器禁用交换，内存上限为每芯 3 GiB 加 3 GiB，启动前另留 4 GiB 主机内存和 4 GiB 磁盘。每颗芯片在同一台主机上运行一个进程。
+
+各芯先独立做一次 32×32 的 FP16 矩阵乘。看到所有芯片的 `FP16 OK` 后再排查 HCCL。若某芯一直没有这行，先检查该芯的计算状态，即使 `npu-smi` 显示 OK 也可能还没有完成本地计算。容器内测试超过 300 秒就请求停止，15 秒后仍未退出会尝试强制结束。超时或报错后请先确认进程已退出、设备可用，再进行下一次测试。
+
+每个测试形状输出一行 JSON。先校验通信结果，再预热 5 次，采样 32 组。每组连续执行 10 次操作，除以 10 得到每次平均微秒数。看 `slowest_us` 中每组最慢芯片的 P50、P95、最大值，结合 `rank_us` 检查单芯波动。`input_bytes` 是每芯发起操作的张量字节数，实际链路流量取决于通信算法。
+
+比较前先检查 `timer`。`npu_event` 使用设备事件计时。某些小消息的设备计时可能为零，检测到无效读数时整组改用 `synchronized_wall`，包括主机提交和等待设备完成的时间。跨计时方式比较时统一看 `wall_us`。只有耗时统计和正确性检查读取结果，归约与收集都使用 HCCL。
+
+- `hidden_*` 测 FP16 隐藏状态 AllReduce，数字代表行数。单请求普通解码是 1 行，MTP 验证为 K+1 行。脚本还覆盖四条请求都做完整验证时的行数，以及 256、1024、2048 行的 Prefill。
+- `draft_logits` 与 `draft_pair` 对比一行草稿的词表分片与两个 FP32 值的 AllGather。`qsa_*` 测 Prefill 中的索引交换。
+- 请用相同版本和设备组合重复测试。这里测的是独立集合通信，不能直接推算整模吞吐或确定物理链路类型。
+
+**把两次结果放在一起看**　如果想比较同卡双芯和跨卡通信，选择同样数量的空闲芯片，分别保存一份日志。下面假设 0、1 在同一张卡上，0、2 分属两张卡。先根据本机拓扑替换编号。若本机只有两个芯片，只做第一组即可。
+
+```bash
+mkdir -p results/hccl
+./scripts/bench_hccl.sh 0,1 > results/hccl/a.log
+./scripts/bench_hccl.sh --summary results/hccl/a.log
+
+# 第二台机器或另一组空闲设备也可以独立采集
+./scripts/bench_hccl.sh 0,2 > results/hccl/b.log
+./scripts/bench_hccl.sh --summary results/hccl/a.log results/hccl/b.log
+```
+
+`--summary` 只读取本地日志，无需 Docker 或芯片。请用同一版脚本，每个文件保存一次完整的测试。表格统一显示 `wall_us` 的 P50、P95，单位为微秒。`p50 delta` 等于第二次减第一次，正数表示第二次更慢。比较 `hidden_1` 到 `hidden_8` 可以看小批量解码的通信开销，比较 `draft_logits` 和 `draft_pair` 可以看缩小选词数据量能省多少时间。若同时改变了芯片数和拓扑，两者都可能影响结果。只有实际服务 A/B 能判断选词改动是否加速。
+
+<a id="generic-ep"></a>
+#### 专家并行（EP，实验性）
+
+默认 `QWEN4_EP=0`。开启后，注意力层仍按 TP 切分，MoE 层把完整专家分给各芯片。两芯各放 128 个专家，八芯各放 32 个。比如在两芯机器上做对照，先在只设置了模型和镜像的终端里启动一次普通 TP，再停掉服务，只把 `QWEN4_EP` 改成 `1` 重启。
+
+```bash
+export QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=eager
+export QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_SEQS=4
+export QWEN4_BATCH_MODE=stable QWEN4_GDN_ALIGN=tail
+QWEN4_EP=0 ./scripts/serve.sh "$MODEL_DIR"
+# 第一轮测试结束并停服后再执行
+QWEN4_EP=1 ./scripts/serve.sh "$MODEL_DIR"
+```
+
+在另一终端用[精度脚本](../tests/accuracy/README.md)分别运行 `basic`、`concurrent`、`mixed-digits` 和 `objective`。服务日志中的 EP rank 应随芯片编号变化。EP 使用同一组设备，无需额外指定 EP 数。
+
+**EP 和 MTP 暂不可同时使用。** 若未设置 `QWEN4_MODE`，打开 EP 时默认用 `graph`，也可显式选择 `eager`。设置 `graph-mtp` 或 `eager-mtp` 会在启动容器前报错。主模型专家用 W8A8，草稿专家用浮点。旧实验版在两者一起运行时发生过 `MoeInitRoutingV2` 设备错误。现在两条路径统一用本地专家号，启动前会校验容器里的路由和分发文件。修复后通过了离线检查，真机仍待复测。如需 MTP，请关闭 EP 并重新启动服务。
+
+**EP 可能改变部分问题的答案。** 修复 PLE 索引前的两芯 Eager 小样本对照里，关闭 EP 时有 43/72 次完整答对，开启后为 37/72。只核对数字时分别为 52/72 和 45/72。两次运行均使用同一份 W8A8 权重、`stable`、`tail`、1024 分块和无草稿模式。切换专家分片方式会改变激活的量化范围和求和顺序。这个对照包含 6 次复问，只用于发现回归。需要复现原方案时请保持 EP 关闭。更多芯片只做了离线检查。
+
+<a id="generic-prefix"></a>
+#### 复用相同的输入前缀（实验性）
+
+当多个请求开头有相同的长文、系统提示词或历史对话，前缀缓存可以省去重复计算。默认 `QWEN4_PREFIX_CACHING=0`。设置成 `1` 会选择通用路径。仅复用完整页，短输入、开头有变化或旧页已被回收时，可能没有命中。该选项已做两套镜像的离线调度和状态检查，**尚未实测 NPU 上的首包耗时和回答一致性**。
+
+先按前文准备镜像和模型。建议用一个新终端，沿用同一份 `MODEL_DIR` 和 `QWEN4_IMAGE`。第一次先关闭 MTP 和 EP，分别检查无卡调度与最终挂载。
+
+```bash
+export QWEN4_PATH=generic QWEN4_TP=2 QWEN4_MODE=eager QWEN4_EP=0
+export QWEN4_PREFIX_CACHING=1 QWEN4_NUM_GPU_BLOCKS=auto
+export QWEN4_MAX_MODEL_LEN=9216 QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_SEQS=1
+./scripts/check_cpu.sh --cache
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+两步通过后，确认芯片空闲、内存充足，再在同一终端执行 `./scripts/serve.sh "$MODEL_DIR"`。在另一终端按[缓存验收步骤](../tests/accuracy/README.md#prefix-cache)检查实际命中和回答。对照时停服，只改 `QWEN4_PREFIX_CACHING` 后重启，按相同长度和 K 重新测试。切换回默认双芯部署时清除这些环境变量。
+
+若报 `whole pages`、`Mamba align` 或 `copy-on-write`，表示缓存布局或写入方式不满足当前要求。先核对镜像版本和完整挂载，保留错误检查，暂时设 `QWEN4_PREFIX_CACHING=0`。不要把第一次请求的 KV 命中率或 `--check` 成功当作首包提速证据。
 
 <a id="scheduling"></a>
 #### 自定义上下文、Prefill 和并发
@@ -347,14 +523,16 @@ scripts/serve.sh "$MODEL_DIR"
 | `QWEN4_MAX_MODEL_LEN` | 9216 | 每条请求的输入和输出总长度，对应 `--max-model-len` |
 | `QWEN4_MAX_NUM_BATCHED_TOKENS` | 256 | 每轮调度的总 token 预算，影响 Prefill 分块。至少覆盖并发序列数 |
 | `QWEN4_MAX_NUM_SEQS` | 1 | 每轮最多调度的序列数，实际并发还取决于剩余显存和各请求长度 |
-| `QWEN4_NUM_GPU_BLOCKS` | 原配置 64，自定义时 `auto` | 默认保留原有缓存布局。改动上述任一项后由 vLLM 按显存估算缓存，也可以指定正整数块数 |
+| `QWEN4_NUM_GPU_BLOCKS` | 原配置 64，其他情况见右栏 | 设置上述任一项、使用 K>1 或启用前缀缓存时，默认由 vLLM 按显存估算（`auto`）。可以手动指定正整数块数 |
+
+换 TP、K、上下文长度或并发数时，优先用 `QWEN4_NUM_GPU_BLOCKS=auto`。TP 会影响每块的页长，草稿数增加后，递归状态还要保留更多可回滚的位置。例如双芯通用路径、并发上限 4、每轮 1024 token 时，原先测试 64K 使用的 72 个块在 K=3 下只能容纳 62,208 个 token。若启动时报告可用 KV 缓存不足，先检查终端里是否还保留了旧的块数设置。
 
 通用路径默认使用 `QWEN4_QSA=auto`，在长输入中按 TP 组分摊 [QSA 选组](architecture.md#通用分页-prefill)。需要对照精度或排查通信开销时，在启动前执行 `export QWEN4_QSA=local`，重启后各芯独立选组。执行 `unset QWEN4_QSA` 并重启可恢复默认行为。该开关不改变调度参数或 TP2 专用路径，双芯上做通用对照时还需指定 `QWEN4_PATH=generic`。
 
 例如在四芯上设置 32K 上下文、每轮 1,024 tokens、最多四条序列。在同一终端执行，已有镜像和权重时先按上文完成准备。
 
 ```bash
-unset QWEN4_PATH QWEN4_PREFILL QWEN4_DEVICES QWEN4_NUM_GPU_BLOCKS QWEN4_MODE
+unset QWEN4_PATH QWEN4_PREFILL QWEN4_DEVICES QWEN4_NUM_GPU_BLOCKS QWEN4_MODE QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 export QWEN4_TP=4
 export QWEN4_MAX_MODEL_LEN=32768
 export QWEN4_MAX_NUM_BATCHED_TOKENS=1024
@@ -374,15 +552,22 @@ QWEN4_TP=8 QWEN4_MAX_MODEL_LEN=262144 QWEN4_MAX_NUM_BATCHED_TOKENS=4096 \
 <a id="generic-tp2-test"></a>
 #### 双芯通用路径实测配置
 
-以下为[两轮性能对照](performance.md#generic-results)所用的两组配置。先用默认镜像完成准备。在同一终端设置公共参数，然后按需要选择一组。缓存块数是本机实测值，换机器时建议先用 `QWEN4_NUM_GPU_BLOCKS=auto` 评估容量。
+本次[公开版与新版对照](performance.md#release-ab)在通用路径上使用下方公共参数和 192 块缓存。另保留[两轮历史性能对照](performance.md#generic-results)的配置。先用默认镜像完成准备。在同一终端设置公共参数，然后按需要选择一组。缓存块数是本机实测值，换机器时建议先用 `QWEN4_NUM_GPU_BLOCKS=auto` 评估容量。
 
 ```bash
-unset QWEN4_PREFILL QWEN4_DEVICES
+unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 export QWEN4_IMAGE=main QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp
 export QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_SEQS=4 QWEN4_HOST_MEMORY_GIB=16
 ```
 
-**当前版 64K**　默认分摊选组。需要对照时改用 `QWEN4_QSA=local`，其他参数保持不变。
+**本轮 64K**　使用 192 块缓存、K=1、默认目标图和 eager 草稿。保持全新的终端环境，沿用脚本的默认选组与调度策略。为了保护测试主机，计时容器另外限制为 12.75 GiB 内存。此处沿用公共参数的 16 GiB，具体差异见[测试条件](performance.md#release-ab)。
+
+```bash
+export QWEN4_MAX_MODEL_LEN=65536 QWEN4_NUM_GPU_BLOCKS=192 QWEN4_QSA=auto
+./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+**历史第二轮 64K**　默认分摊选组。需要对照时改用 `QWEN4_QSA=local`，其他参数保持不变。
 
 ```bash
 export QWEN4_MAX_MODEL_LEN=65536 QWEN4_NUM_GPU_BLOCKS=72 QWEN4_QSA=auto
@@ -401,7 +586,7 @@ export QWEN4_MAX_MODEL_LEN=262145 QWEN4_NUM_GPU_BLOCKS=240 QWEN4_QSA=local
 重置为双芯专用默认值时，先停止服务，在原终端执行以下命令。保留所选镜像。
 
 ```bash
-unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES QWEN4_QSA
+unset QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES QWEN4_QSA QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_NUM_GPU_BLOCKS QWEN4_HOST_MEMORY_GIB
 ```
 
@@ -411,14 +596,16 @@ unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_
 
 | 通用路径 QWEN4_MODE | 目标模型 Decode | MTP | 图捕获行数 |
 |---|---|---|---|
-| `graph-mtp`（默认） | ACLGraph | K=1 | 2 |
+| `graph-mtp`（关闭 EP 时默认） | ACLGraph | 默认 K=1，实验选项 K=2 至 7 | K+1 |
 | `graph` | ACLGraph | 关闭 | 1 |
-| `eager-mtp` | eager | K=1 | 无 |
+| `eager-mtp` | eager | 默认 K=1，实验选项 K=2 至 7 | 无 |
 | `eager` | eager | 关闭 | 无 |
+
+只想关掉 MTP 时，选择 `QWEN4_PATH=generic QWEN4_MODE=graph`，并清除已导出的 `QWEN4_MTP_*` 选项。此时日志里的 `CompilationMode.NONE` 表示已跳过 `torch.compile`。单请求 Decode 仍用 ACLGraph。在上下文上限超过 2048 的服务中，第一条进入单行回放的请求会打印 `QWEN4_GENERIC_REPLAY 1` 及两种缓存页大小。
 
 ```bash
 # 仅检查本地文件。选用 release 版本时保留 QWEN4_IMAGE=release
-unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH
+unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 QWEN4_TP=2 QWEN4_PATH=generic scripts/serve.sh "$MODEL_DIR" --check
 ```
 
@@ -428,6 +615,105 @@ QWEN4_TP=2 QWEN4_PATH=generic scripts/serve.sh "$MODEL_DIR" --check
 QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"
 ```
 
+**选择每轮的草稿数**　通用路径的 `QWEN4_MTP_K` 默认是 1。以 K=2 为例，草稿模型连续预测两个 token，目标模型一次验证三行。启动前先停掉旧服务，确认芯片空闲。以下命令只对这次启动启用 K=2。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 scripts/serve.sh "$MODEL_DIR"
+```
+
+把 `graph-mtp` 换成 `eager-mtp` 可关闭目标模型图回放。恢复 K=1 时去掉 `QWEN4_MTP_K=2`。显式指定 `QWEN4_PATH=tp2` 时只接受 K=1。关闭 MTP 时请先 `unset QWEN4_MTP_K`。上下文长度和每轮 token 预算都要至少为 K+1。310P 递归算子最多容纳 8 行验证数据，含目标行，故 K 上限为 7。
+
+例如把上面的 `QWEN4_MTP_K=2` 改为 `QWEN4_MTP_K=3` 就能测试三枚草稿。每多一枚都要多做一次草稿计算，并占用更多状态缓存。调大 K 后如果启动提示可用缓存不足，先清除手动指定的 `QWEN4_NUM_GPU_BLOCKS` 并显式设置目标上下文长度，让 vLLM 估算容量。建议用[相同输入](../tests/accuracy/README.md)比较接受率、生成 ID 和实际速度。
+
+**按词表分片选草稿**　默认 `QWEN4_MTP_ARGMAX=full`。通用路径使用 `graph-mtp` 或 `eager-mtp` 时，可试用 `local`。各芯在 NPU 上找出自己分片的最高分和全局 Token ID，交换候选后选出最终草稿。目标模型的验证和概率输出保持原样。TP2 专用路径不接受此选项。
+
+```bash
+QWEN4_PATH=generic QWEN4_TP=2 QWEN4_MODE=graph-mtp QWEN4_MTP_K=1 \
+  QWEN4_MTP_ARGMAX=local scripts/serve.sh "$MODEL_DIR"
+```
+
+首次选词时检查工作进程日志中的 `QWEN4_MTP_LOCAL_ARGMAX` 和 `device=npu`。将 `local` 改回 `full` 可做同配置对照。通信量降低后，局部选词与同步仍有开销，建议同时比较实际 Decode、接受率和生成 ID。
+
+**后续草稿的输入准备**　通用 K≥2 在 `graph-mtp` 和 `eager-mtp` 下默认使用 `QWEN4_MTP_PREPARE=npu`。草稿 ID、拒绝后的长度、位置与缓存槽号在 NPU 上计算，复用目标模型已经排好顺序的设备页表。原有 vLLM 调度、采样结果处理和部分注意力元数据仍需要主机。这个选项不会增加 CPU 工作线程，也不会为草稿模型开启图回放。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 \
+  QWEN4_MTP_PREPARE=npu scripts/serve.sh "$MODEL_DIR"
+```
+
+草稿用 eager 执行时，可以把 `npu` 换成 `host` 对照原版。恢复 K=1 或专用路径前，若曾导出该变量，请执行 `unset QWEN4_MTP_PREPARE`。
+
+**单请求草稿图**　`QWEN4_MODE=graph-mtp` 默认只为目标模型回放图。通用路径还可以设置 `QWEN4_MTP_DRAFT=graph`，让草稿模型复用已捕获的计算和当前请求的页表。上下文上限需大于 2048。K 大于 1 时自动选择 `QWEN4_MTP_PREPARE=npu`，请先清除显式设置的 `host`。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 \
+  QWEN4_MTP_DRAFT=graph QWEN4_MTP_QSA=batch QWEN4_MTP_ROUTER=rowwise \
+  QWEN4_GDN_ALIGN=tail scripts/serve.sh "$MODEL_DIR"
+```
+
+发送一条足够长的续写请求。每种行数预热两次后，日志中应看到 `QWEN4_DRAFT_GRAPH` 和行数。K=2 时一般先看到 3 行和 1 行，再看到 `QWEN4_DRAFT_REUSE`。多请求、预填充、验证长度不足和有填充行的批次继续执行 eager 草稿。只想关闭草稿图时，改用 `QWEN4_MTP_DRAFT=eager`。对比两者的速度时，给 K=2 的两组都显式指定 `QWEN4_MTP_PREPARE=npu`，避免同时改变输入准备方式。
+
+**逐行专家路由**　通用路径的 K≥2 单请求验证图可以对 K+1 行分数分别调用单行 NPU 算子，省去路由分数补齐。仅在 `graph-mtp` 模式下使用以下命令。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 QWEN4_MTP_ROUTER=rowwise scripts/serve.sh "$MODEL_DIR"
+```
+
+默认 `QWEN4_MTP_ROUTER=padded` 沿用原有计算。去掉命令中的 `QWEN4_MTP_ROUTER=rowwise` 即可回退。此选项不改变 Prefill、混合批次、Eager 或 TP2 专用优化。用[混合检索测试](../tests/accuracy/README.md)排查并发输出差异时，请固定镜像、输入和调度参数，同时记录实际分块。
+
+**通用路径的独立实验选项**
+
+|变量|默认值|启用后的行为|
+|---|---|---|
+|`QWEN4_GDN_ALIGN`|`0`|`1` 让调度器尽量在 64 个 token 的边界结束中间 Prefill 分块，减少尾部逐行递推。`tail` 在此基础上尽量给最后一块留出至少 129 个 token。每步或每请求的有效上限低于 192 时，`tail` 退回 `1`。两种模式都保留 Decode 和草稿验证逻辑。|
+|`QWEN4_MTP_QSA`|`serial`|`batch` 适用于通用 `graph-mtp`。每组最多四行验证共用一次压缩键读取和索引打分，各行独立判断哪些位置可见。|
+|`QWEN4_QSA_METADATA`|`native`|`device` 仅适用于通用路径。在设备上计算每个 token 属于哪条请求，让同一批中的目标模型层复用缓存写入位置。草稿单独计算。单请求解码图按页刷新行号，每轮重新读取物理页表。重排请求时，原始键的环形缓存只传必需的页号。已做无卡数值对照，尚未验证上卡性能。设回 `native` 或取消变量即可恢复。|
+|`QWEN4_BATCH_MODE`|`native`|`stable` 减少更换 K 或合批时的舍入差异。它在 NPU 上调整 W8A8 专家投影的行数、共享专家门控的累加方式、PLE 点积的分组和 QSA 的 Softmax 宽度。会增加计算和临时显存。建议先用 `mtp-tail` 对照关闭 MTP 时的输出，再用 `concurrent` 和 `mtp-overlap` 比较短题与长文续写。|
+
+输入 5137 个 token、每步预算 1024 时，单独运行的 `1` 模式通常分成 5 × 1024 + 17。`tail` 改为 4 × 1024 + 896 + 145，避免最后 17 个 token 单独进入小批量专家投影。它只调整分块位置，不填充输入。原来只剩 1 个 token 的尾块保留原样，以便复用 Decode 路径。并发时可能把剩余预算不足的请求推迟到下一步，首个请求仍能推进。分块变化可能改变候选概率，不能保证所有请求逐位相同。
+
+在双芯上单独测试 K=1 批量 QSA 时，请显式指定通用路径。保留 `QWEN4_MTP_K=1`，把 `batch` 换成 `serial` 即可做对照。此选项用于超过 2048 上下文的单请求验证，混合批次继续执行原来的逐请求逻辑。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=1 \
+  QWEN4_MTP_QSA=batch scripts/serve.sh "$MODEL_DIR"
+```
+
+以下命令在 K=2 模式下同时启用批量 QSA、分块对齐和逐行专家路由。部署到更多芯片时按上文设置 TP 和设备编号。
+
+```bash
+QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 \
+  QWEN4_MTP_ROUTER=rowwise QWEN4_MTP_QSA=batch QWEN4_GDN_ALIGN=1 \
+  scripts/serve.sh "$MODEL_DIR"
+```
+
+要试用尾块调整，把上面命令里的 `QWEN4_GDN_ALIGN=1` 换成 `QWEN4_GDN_ALIGN=tail`。K=1 也可以单独设置这个变量。对照时每次只改一个变量。分块对齐可能让某一步少处理一些 token，仍会受混合请求的实际组成影响。用 `mixed` 分别核对数字、格式和候选概率。要恢复上面的通用 K=2 默认行为，去掉后三个选项。已用 `export` 设置过变量时，先按本节的 `unset` 命令清理。
+
+<a id="generic-k2"></a>
+**复现双芯通用 K=2 对照**　下面是本机 310P3 双芯、默认镜像的回归参数。每条请求的 65,536 上限包含生成部分。单独跑过 65,280 个 token 的输入，四并发用的是短题。测试时服务和客户端在同一个断网容器内，日常部署按下方命令从主机访问。请使用干净的终端，只保留模型和镜像配置。
+
+```bash
+QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp \
+  QWEN4_MTP_K=2 QWEN4_MTP_PREPARE=npu QWEN4_MTP_DRAFT=graph \
+  QWEN4_MTP_QSA=batch QWEN4_MTP_ROUTER=rowwise QWEN4_MTP_ARGMAX=full \
+  QWEN4_GDN_ALIGN=tail QWEN4_BATCH_MODE=stable \
+  QWEN4_MAX_MODEL_LEN=65536 QWEN4_MAX_NUM_BATCHED_TOKENS=1024 \
+  QWEN4_MAX_NUM_SEQS=4 QWEN4_NUM_GPU_BLOCKS=192 QWEN4_HOST_MEMORY_GIB=14 \
+  scripts/serve.sh "$MODEL_DIR"
+```
+
+192 个缓存块和 14 GiB 主机内存上限用于固定本次对照条件。换机器时可去掉这两个变量，保留显式上下文参数，让 vLLM 自动估算缓存并恢复脚本的内存默认值。启动完成后在另一个终端运行以下命令。
+
+```bash
+python3 -B -m tests.accuracy run concurrent --profile generic --allow-inference
+python3 -B -m tests.accuracy run mixed-digits --profile generic --allow-inference
+python3 -B -m tests.accuracy.stream --allow-inference --k 2 --prompt 7936 --output 256 --repeat 3 --save
+```
+
+确认工作进程日志里出现 `QWEN4_GENERIC_REPLAY`、宽度 3 和 1 的 `QWEN4_DRAFT_GRAPH` 以及 `QWEN4_DRAFT_REUSE`。对照分片选词时，停止服务，等芯片释放后，只改成 `QWEN4_MTP_ARGMAX=local` 并重复同一组命令。比较[两份流式报告](../tests/accuracy/README.md#离线比较两份报告)时加 `--atol 0 --timings`。每步的生成 ID、候选 ID 和对数概率都相同，才会列出首包、Decode 和整条请求耗时的变化。
+
+**怎么选 K**　用相同的输入、输出长度和采样设置，先看首包时间 `ttft_s` 和整条请求耗时 `elapsed_s`，再看 `decode_tps`。长文检索只需要回答几个数字时，额外的草稿计算可能让首包变慢，建议也对照一次关闭 MTP 的 `QWEN4_MODE=graph`。关闭时去掉服务命令中的所有 `QWEN4_MTP_*` 选项，测试客户端用 `--k 0`。长篇续写更容易从较高的 Decode 吞吐中受益。
+
 `QWEN4_PREFILL` 用于专用 TP2 的 P96、P96-base 或 P101。通用模式请保持该变量未设置。兼容旧命令中的 `QWEN4_PREFILL=eager`，它要求通用模式同时关闭图和 MTP。恢复双芯专用配置见下方重置命令。
 
 [启动前检查](../scripts/internal/weights.py)按已校验的模型配置判断能否分片。当前模型有 16 个注意力头，要求能被 TP 整除。2 个 KV 头可按组复制，GDN 的 16 个键头、32 个值头及专家层宽度也要能整分。所以 TP8 每芯分到 2 个查询头，TP16 每芯 1 个。TP3、TP6 和 TP32 等配置会被拒绝。其他并行方式如 PP 或 DP 不在此脚本的范围内。
@@ -435,7 +721,7 @@ QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp scripts/serve.sh "$MODEL_DIR"
 以下以 TP8 为例。先按上方命令重置此前导出的调度变量。两芯主机也可运行 `--check`，它不测试设备可见性、PCIe 拓扑、HCCL 通信、内存容量或整模精度。
 
 ```bash
-unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH
+unset QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR" --check
 ```
 
@@ -447,7 +733,7 @@ scripts/check_cpu.sh --tp 8
 QWEN4_IMAGE=release scripts/check_cpu.sh --tp 8
 ```
 
-`--tp` 可选 2、4、8。两套 x86-64 镜像均通过这三组测试。测试用 Gloo 实际交换组号，对比同分和非同分输入、64K 末尾的 256 行、混合请求的注意力输出和缓存写入，再合并各进程查到的 PLE 嵌入。输入为合成张量，未加载整模。TP16 仅做分片和单进程模拟检查。
+`--tp` 可选 2、4、8、16。两套本地 x86-64 镜像均通过这四组 CPU/Gloo 测试。测试使用合成张量，按固定模型对应的页长 1152、640、384、256 构造缓存，跨进程交换 QSA 组号、合并 PLE 嵌入和专家输出，并检查草稿选词。还会核对同分时的顺序、混合请求的注意力输出和缓存写入。在 TP16 的 64K 末尾，256 行由各进程独立计算，512 行才够每个进程分到一个 32 行的块。该检查无需 NPU，不能验证实卡的 HCCL 连通性、精度或速度。
 
 确认同一台主机有足够的空闲芯片、主机内存和可用的跨芯 HCCL 通信后再启动。默认设备编号从 0 连续递增到 TP 减一。可用 `QWEN4_DEVICES` 指定顺序，数量必须等于 TP，不能重复。
 
