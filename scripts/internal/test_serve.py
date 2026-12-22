@@ -80,8 +80,15 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         small = run(model, cpus=1)
         assert small.count("--cpus=1 ") == 1 + int(release)
         assert "--cpus=2 " not in small and "--cpus=8 " not in small
+        for invalid in ("", "2", "-1", "true", "1+0"):
+            run(model, PREFIX_CACHING=invalid, status=2, error="QWEN4_PREFIX_CACHING")
+        run(model, route="tp2", PREFIX_CACHING="1", status=2, error="Prefix caching")
+        cached = run(model, PREFIX_CACHING="1")
+        assert "QWEN4_PATH=generic" in cached and cached.count("--enable-prefix-caching") == 1
+        assert cached.count("UnpaddedPrefillScheduler") == 1
         assert "UnpaddedPrefillScheduler" in run(model, MAX_NUM_SEQS="4")
         assert "--scheduler-cls" not in run(model, MAX_NUM_SEQS="4", mode="eager")
+        assert "--no-enable-prefix-caching" not in cached
         ordinary = run(model)
         assert "QWEN4_QSA_METADATA=" not in ordinary
         assert ordinary.count("QWEN4_PLE_INDICES=exact") == 1
@@ -231,7 +238,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "--max-model-len 9216" in multi and "QWEN4_PATH=generic" in multi
             assert "--max-num-seqs 1 " in multi and "--max-num-batched-tokens 256 " in multi
             assert "--num-gpu-blocks-override 64 " in multi
-            for options in (dict(MTP_K="7"),):
+            for options in (dict(MTP_K="7"), dict(PREFIX_CACHING="1"), dict(MTP_K="7", PREFIX_CACHING="1")):
                 assert "--num-gpu-blocks-override" not in run(model, tp=tp, **options)
                 explicit = run(model, tp=tp, NUM_GPU_BLOCKS="96", **options)
                 assert "--num-gpu-blocks-override 96 " in explicit
@@ -244,6 +251,11 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "--num-gpu-blocks-override" not in run(model, tp=tp, NUM_GPU_BLOCKS="auto")
             assert "P29_BATCH=1" not in multi and "QWEN4_PREFILL=generic" in multi
             assert "--enable-expert-parallel" not in multi
+            combined = run(model, tp=tp, route=route, mode="graph-mtp", PREFIX_CACHING="1",
+                           MTP_K="2", MTP_DRAFT="graph", GDN_ALIGN="tail")
+            assert combined.count("--enable-prefix-caching") == 1 and "--no-enable-prefix-caching" not in combined
+            assert "--enable-expert-parallel" not in combined
+            assert "TailAlignedPrefillScheduler" in combined and "QWEN4_MTP_PREPARE=npu" in combined
             assert "--memory=18g --memory-swap=18g" in multi
             for mode in ("graph-mtp", "graph", "eager-mtp", "eager"):
                 cmd = multi if mode == "graph-mtp" else run(model, tp=tp, route=route, mode=mode)

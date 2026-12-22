@@ -1232,12 +1232,12 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 or vllm_config.parallel_config.decode_context_parallel_size != 1
                 or not supported_spec
                 or (not vllm_config.model_config.enforce_eager and not graph_decode)
-                or vllm_config.cache_config.enable_prefix_caching
+                or (OPTIMIZED and vllm_config.cache_config.enable_prefix_caching)
                 or vllm_config.kv_transfer_config is not None
             ):
                 raise ValueError(
                     "310P Qwen4 requires local KV, eager or FULL_DECODE_ONLY. "
-                    "Disable prefix caching and use generic for MTP K=2..7. Tuned TP2 supports K=1."
+                    "Use generic for prefix caching or MTP K=2..7. Tuned TP2 supports K=1."
                 )
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)

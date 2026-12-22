@@ -4,10 +4,12 @@ cd "$(dirname "$0")/.."
 source scripts/internal/pins.sh
 if [[ $# == 0 ]]; then
   entry=(/src/scripts/internal/check_cpu.py)
+elif [[ $# == 1 && $1 == --cache ]]; then
+  entry=(/src/scripts/internal/check_cache.py)
 elif [[ $# == 2 && $1 == --tp && $2 =~ ^(2|4|8|16)$ ]]; then
   entry=(/src/scripts/internal/check_tp.py "$2")
 else
-  echo "Usage: $0 [--tp 2|4|8|16]" >&2
+  echo "Usage: $0 [--cache | --tp 2|4|8|16]" >&2
   exit 2
 fi
 check_pinned_image

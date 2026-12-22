@@ -61,7 +61,7 @@ from vllm_ascend.core.kv_cache_compat import (
     get_group_layer_layouts,
     get_group_layout,
 )
-from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
+from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec, is_prefix_cacheable
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.patch.worker.patch_bind_kv_cache import bind_kv_cache_to_layers
 from vllm_ascend.utils import (
@@ -97,6 +97,38 @@ def _align_qsa_indexer_page(group, builder):
     if spec.num_states * builder.compress_ratio != spec.block_size:
         raise ValueError("Compressed QSA slots do not cover a whole manager page")
     builder.storage_block_size = spec.num_states
+
+
+def _check_qwen4_prefix_layout(cache, layout):
+    """Allow only complete QSA pages backed by matching recurrent checkpoints."""
+    page = cache.block_size
+    if (OPTIMIZED or cache.mamba_cache_mode != "align" or not page or page % 4
+            or getattr(layout, "hash_block_size", None) not in (None, page)
+            or getattr(layout, "cache_hit_alignment_tokens", None) not in (None, page)):
+        raise ValueError("Qwen4 prefix caching needs generic whole pages and Mamba align mode")
+    has_recurrent = False
+    ring_groups, kv_groups = set(), set()
+    for group_id, group in enumerate(layout.kv_cache_groups):
+        for spec in get_group_layer_layouts(group).values():
+            if is_circular_kv_cache_spec(spec):
+                # Incomplete groups contain uncommitted keys and belong to
+                # one request only. The next page starts a fresh group.
+                if is_prefix_cacheable(spec) or page % spec.block_size:
+                    raise ValueError("Qwen4 raw-key rings must be private and divide a cache page")
+                ring_groups.add(group_id)
+                continue
+            if not is_prefix_cacheable(spec) or spec.block_size != page:
+                raise ValueError("Qwen4 K/V, compressed keys and recurrent states must share a page boundary")
+            if isinstance(spec, MambaSpec):
+                if spec.mamba_cache_mode != "align" or getattr(spec, "num_prefill_checkpoint_blocks", 0):
+                    raise ValueError("Qwen4 needs recurrent checkpoints at chunk ends")
+                has_recurrent = True
+            else:
+                kv_groups.add(group_id)
+    # Captured QSA layers reuse one set of page tables. The write
+    # destination for a compressed group comes from its main token slot.
+    if not has_recurrent or len(ring_groups) != 1 or len(kv_groups) != 1 or ring_groups & kv_groups:
+        raise ValueError("Qwen4 prefix caching requires one K/V and compressed-key group and a private ring group")
 
 
 def _post_update_cpu(
@@ -804,7 +836,13 @@ class NPUModelRunner310V2(NPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         copies = scheduler_output.kv_cache_block_copies
         if copies:
+            if self.cache_config.enable_prefix_caching:
+                raise ValueError("Qwen4 prefix caching supports only whole pages without copy-on-write")
             raise ValueError('P38 forbids copy-on-write')
+        if self.cache_config.enable_prefix_caching:
+            for req in scheduler_output.scheduled_new_reqs:
+                if req.num_computed_tokens % self.cache_config.block_size:
+                    raise ValueError("Cannot restore Qwen4 recurrent state from a partial prefix page")
         pending_copies: list[KVCacheBlockCopy] | None = None
         if copies:
             pending_copies = self._dedupe_kv_cache_block_copies(copies)
@@ -841,6 +879,8 @@ class NPUModelRunner310V2(NPUModelRunner):
         """Allocate 310P attention caches as NZ and hybrid Mamba caches as ND."""
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+        if self.cache_config.enable_prefix_caching:
+            _check_qwen4_prefix_layout(self.cache_config, kv_cache_config)
 
         block_sizes = []
         max_num_blocks_per_group = []

@@ -14,6 +14,12 @@ fi
 path=${QWEN4_PATH-auto}
 mtp_k=${QWEN4_MTP_K-1}
 batch_mode=${QWEN4_BATCH_MODE-native}
+prefix=${QWEN4_PREFIX_CACHING-0}
+case "$prefix" in
+  0) prefix_arg=--no-enable-prefix-caching ;;
+  1) prefix_arg=--enable-prefix-caching ;;
+  *) echo "QWEN4_PREFIX_CACHING must be 0 or 1" >&2; exit 2 ;;
+esac
 case "$batch_mode" in
   native|stable) ;;
   *) echo "QWEN4_BATCH_MODE must be native or stable" >&2; exit 2 ;;
@@ -26,7 +32,7 @@ if [[ -v QWEN4_MAX_MODEL_LEN || -v QWEN4_MAX_NUM_BATCHED_TOKENS ||
   custom=true
 fi
 if [[ $path == auto ]]; then
-  if [[ $tp == 2 && $custom == false && $mtp_k == 1 && $batch_mode == native ]]; then
+  if [[ $tp == 2 && $custom == false && $mtp_k == 1 && $batch_mode == native && $prefix == 0 ]]; then
     path=tp2
   else
     path=generic
@@ -103,6 +109,7 @@ memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
   [[ $mtp_k == 1 ]] || { echo "Use QWEN4_PATH=generic for MTP K>1" >&2; exit 2; }
   [[ $batch_mode == native ]] || { echo "Stable batches require QWEN4_PATH=generic" >&2; exit 2; }
+  [[ $prefix == 0 ]] || { echo "Prefix caching requires QWEN4_PATH=generic" >&2; exit 2; }
   [[ $custom == false ]] || { echo "Unset the scheduling overrides or use QWEN4_PATH=generic" >&2; exit 2; }
   [[ $mode == graph-mtp ]] || { echo "Use QWEN4_PATH=generic to change the decode mode" >&2; exit 2; }
   prefill=${QWEN4_PREFILL-p96}
@@ -132,7 +139,7 @@ elif [[ $path == generic ]]; then
   # The legacy 64-block budget may not fit the extra recurrent pages for
   # multiple drafts or prefix checkpoints. Let the planner size these too.
   blocks=${QWEN4_NUM_GPU_BLOCKS-auto}
-  if [[ $custom == false && $mtp_k == 1 ]]; then blocks=64; fi
+  if [[ $custom == false && $mtp_k == 1 && $prefix == 0 ]]; then blocks=64; fi
   # Positions, scheduler counts and page IDs use signed int32 buffers.
   positive_int32() {
     [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 2147483647 ))
@@ -150,7 +157,7 @@ elif [[ $path == generic ]]; then
     profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.AlignedPrefillScheduler)
   elif [[ $align == tail ]]; then
     profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.TailAlignedPrefillScheduler)
-  elif [[ ( $mode == *-mtp && $seqs != 1 ) ]]; then
+  elif [[ $prefix == 1 || ( $mode == *-mtp && $seqs != 1 ) ]]; then
     profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.UnpaddedPrefillScheduler)
   fi
   if [[ $blocks != auto ]]; then
@@ -314,7 +321,7 @@ fi
 args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
       "${profile[@]}"
       --no-async-scheduling --max-num-seqs "$seqs" --gpu-memory-utilization 0.92 --served-model-name qwen4
-      --trust-remote-code --quantization ascend --language-model-only --no-enable-prefix-caching
+      --trust-remote-code --quantization ascend --language-model-only "$prefix_arg"
       --additional-config '{"ascend_compilation_config":{"enable_npugraph_ex":false}}')
 # Check actual Python resolution with all binds in place before allowing the
 # Ascend runtime, including when the operator starts without a prior --check.

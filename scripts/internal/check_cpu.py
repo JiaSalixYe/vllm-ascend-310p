@@ -51,7 +51,7 @@ def helpers(path, *names):
     return scope
 
 
-class PageLayoutTest(unittest.TestCase):
+class PrefixCacheTest(unittest.TestCase):
     def test_only_unmapped_qsa_rings_use_compact_tables(self):
         env = helpers("worker/v2/model_runner.py", "_block_table_width_310p")
         env["is_circular_kv_cache_spec"] = lambda spec: spec == "ring"
@@ -79,6 +79,161 @@ class PageLayoutTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 align(group, builder)
         align(NS(backend=NS(get_name=lambda: "GDN")), NS())
+
+    def test_qsa_shared_prefix_private_suffix(self):
+        from qwen4_exp import qsa_fallback, qsa_generic
+
+        torch.manual_seed(412)
+        page, length, dim, budget = 24, 53, 8, 8
+        group_page = page // 4
+        branches = []
+        for branch in range(2):
+            tensors = [torch.rand(length, heads, dim) for heads in (2, 1, 1, 4, 1)]
+            if branch:
+                for data, common in zip(tensors, branches[0], strict=True):
+                    data[:page].copy_(common[:page])
+            branches.append(tensors)
+
+        def allocate(ring, replay=False):
+            shape = (2, 5) if replay else (5, 2)
+            kv = torch.full((*shape, page, 1, dim), float("nan")).unbind(0 if replay else 1)
+            keys = torch.full((5, 1, group_page, dim), float("nan"))
+            # The real ring can hold three int64 RoPE axes next to each
+            # floating-point key. Preserve that row stride during writes.
+            raw = torch.full((2, ring, 1, dim + (6 if with_rope else 0)), float("nan"))
+            rope = raw[..., dim:].view(torch.int64) if with_rope else None
+            return kv, keys, raw[..., :dim], rope
+
+        def run(storage, branch, start, width=0):
+            kv, compressed, raw, rope = storage
+            query, key, value, index_q, hidden = branches[branch]
+            table = torch.tensor([3, 1, 4] if branch else [3, 2, 0])
+
+            def rotate(h, p):
+                if rope is None:
+                    return h
+                self.assertTrue(((p >= 0) & (p < length)).all(), "stale RoPE position")
+                return h * (1 + p[:, :1, None] / length)
+
+            index = NS(compress_ratio=4, index_head_dim=dim,
+                       raw_key_cache=NS(key_cache=raw, rope_position_cache=rope,
+                                        cache_config=NS(enable_prefix_caching=True)),
+                       compressed_key_cache=NS(kv_cache=compressed),
+                       project_qk=lambda h, p: (index_q[p], h), normalize_compressed_keys=rotate)
+            rows = (table[:, None] * page + torch.arange(page)).flatten()
+            groups = (table[:, None] * group_page + torch.arange(group_page)).flatten()
+            out = torch.empty_like(query)
+            ring = raw.size(1)
+            # Poison all old ring data, including a previous request's
+            # uncommitted group. No raw key may be read across the hit.
+            raw[branch].fill_(float("nan"))
+            if rope is not None:
+                rope[branch].fill_(2**40)
+            cursor = start
+            for stop in ([length] if start == 0 else [page + 1, page + 3, page + 9, length]):
+                while cursor < stop:
+                    end = min(cursor + width, stop) if width else stop
+                    sl = slice(cursor, end)
+                    pos = torch.arange(cursor, end)
+                    args = index, hidden[sl], pos, query[sl], key[sl], value[sl], kv, out[sl]
+                    if width:
+                        inputs = pos, torch.tensor([branch]), rows[pos], rows, groups
+                        qsa_fallback.graph_sparse_paged_qsa(*args, inputs, dim**-0.5, budget)
+                    else:
+                        main = NS(block_table=table[None], slot_mapping=rows[pos])
+                        side = NS(logical_positions=pos, num_actual_tokens=len(pos),
+                                  query_start_loc=torch.tensor([0, len(pos)]), block_table=torch.tensor([[branch]]),
+                                  slot_mapping=branch * ring + pos % ring)
+                        qsa_generic.sparse_paged_qsa(
+                            *args, main, side, NS(block_table=table[None]), dim**-0.5, budget)
+                    cursor = end
+            return out[page:]
+
+        for with_rope in (False, True):
+            baseline = [run(allocate(12), branch, 0) for branch in (0, 1)]
+            for width in (0, 1, 2, 3, 4, 5, 6, 7, 8):
+                for batch in ((False, True) if width > 1 else (False,)):
+                    with patch.object(qsa_fallback, "_BATCH_VERIFY", batch), self.subTest(
+                        width=width, batch=batch, rope=with_rope
+                    ):
+                        storage = allocate((max(width, 1) + 6) // 4 * 4, replay=bool(width))
+                        run(storage, 0, 0)
+                        shared = [x[3].clone() for x in (*storage[0], storage[1])]
+                        for branch in (1, 0, 1):
+                            actual = run(storage, branch, page, width)
+                            torch.testing.assert_close(actual, baseline[branch], atol=1e-6, rtol=1e-5)
+                            for ref, tensor in zip(shared, (*storage[0], storage[1]), strict=True):
+                                self.assertTrue(torch.equal(ref, tensor[3]))
+
+    def test_incomplete_graph_group_never_writes_a_shared_page(self):
+        from qwen4_exp import qsa_fallback as qsa
+
+        page, dim = 16, 8
+        table = torch.tensor([3, 1])
+        cache = torch.randn(2, 4, page, 1, dim).unbind()
+        keys = torch.randn(4, page // 4, 1, dim)
+        indexer = NS(compress_ratio=4, compressed_key_cache=NS(kv_cache=keys),
+                     raw_key_cache=NS(key_cache=torch.randn(4, 8, 1, dim), rope_position_cache=None,
+                                      cache_config=NS(enable_prefix_caching=True)),
+                     project_qk=lambda h, p: (h.expand(-1, 4, -1), h),
+                     normalize_compressed_keys=lambda h, p: h)
+        rows = (table[:, None] * page + torch.arange(page)).flatten()
+        group_rows = torch.empty(2 * page // 4, dtype=torch.long)
+        original = torch.Tensor.index_copy_
+        writes = []
+
+        def record(tensor, axis, indices, data):
+            if tensor.data_ptr() == keys.data_ptr():
+                writes.extend(indices.tolist())
+            return original(tensor, axis, indices, data)
+
+        # Check destinations, even if a write would restore identical bits.
+        with patch.object(torch.Tensor, "index_copy_", record):
+            for batch in (False, True):
+                for width in (1, 2, 3, 4):
+                    pos = torch.arange(page, page + width)
+                    qsa.refresh_rows(group_rows, torch.arange(len(group_rows)), table, page // 4,
+                                     (pos[-1:] + 1) // 4 - 1)
+                    x = torch.randn(width, 1, dim)
+                    args = pos, torch.tensor([2]), rows[pos], rows, group_rows
+                    writes.clear()
+                    with patch.object(qsa, "_BATCH_VERIFY", batch):
+                        qsa.graph_sparse_paged_qsa(indexer, x, pos, x, x, x, cache, torch.empty_like(x),
+                                                   args, dim**-0.5, 8)
+                    self.assertTrue(all(i == page // 4 for i in writes), (batch, width, writes))
+                    if width == 4:
+                        self.assertIn(page // 4, writes)
+
+    def test_only_whole_pages_with_private_ring(self):
+        env = helpers("worker/v2/model_runner.py", "_check_qwen4_prefix_layout")
+
+        class Recurrent(NS):
+            pass
+
+        env.update(OPTIMIZED=False, MambaSpec=Recurrent, get_group_layer_layouts=lambda x: x,
+                   is_circular_kv_cache_spec=lambda s: getattr(s, "ring", False),
+                   is_prefix_cacheable=lambda s: getattr(s, "shared", True))
+        validate = env["_check_qwen4_prefix_layout"]
+        for size in (384, 1152, 2304):
+            ring = NS(ring=True, block_size=12, shared=False)
+            kv = NS(block_size=size)
+            state = Recurrent(block_size=size, mamba_cache_mode="align", num_prefill_checkpoint_blocks=0)
+            cache = NS(block_size=size, mamba_cache_mode="align")
+            layout = NS(hash_block_size=size, cache_hit_alignment_tokens=size,
+                        kv_cache_groups=[{"raw": ring}, {"main": kv, "compressed": kv}, {"gdn": state}])
+            validate(cache, layout)
+            for obj, name, bad in ((ring, "shared", True), (ring, "block_size", 5),
+                                   (kv, "block_size", size // 2), (state, "mamba_cache_mode", "none"),
+                                   (state, "num_prefill_checkpoint_blocks", 1), (layout, "hash_block_size", 4),
+                                   (layout, "cache_hit_alignment_tokens", 128),
+                                   (layout, "kv_cache_groups", layout.kv_cache_groups[1:]),
+                                   (layout, "kv_cache_groups", [*layout.kv_cache_groups, {"second": kv}]),
+                                   (layout, "kv_cache_groups", [*layout.kv_cache_groups, {"second": ring}])):
+                with patch.object(obj, name, bad), self.assertRaises(ValueError):
+                    validate(cache, layout)
+            with patch.dict(env, {"OPTIMIZED": True}), self.assertRaises(ValueError):
+                validate(cache, layout)
+
 
 class StableProjectionTest(unittest.TestCase):
     def test_replicated_gate(self):
