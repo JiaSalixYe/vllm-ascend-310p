@@ -45,13 +45,61 @@ def helpers(path, *names):
     source = Path(__file__).resolve().parents[2] / "vllm_ascend/_310p" / path
     module = ast.parse(source.read_text())
     functions = [*module.body, *(f for c in module.body if isinstance(c, ast.ClassDef) for f in c.body)]
-    module.body = [f for f in functions if isinstance(f, ast.FunctionDef) and f.name in names]
+    module.body = [f for f in functions if isinstance(f, (ast.FunctionDef, ast.ClassDef)) and f.name in names]
     scope = {"torch": torch}
     exec(compile(module, str(source), "exec"), scope)
     return scope
 
 
 class PrecisionTest(unittest.TestCase):
+    def test_ple_decode_rows(self):
+        """Compare the real safetensors reader for short batches, including failed hints."""
+        import json
+        import tempfile
+        import numpy as np
+        from safetensors import safe_open
+        from safetensors.torch import save_file
+
+        ops = helpers("../models/qwen4_exp/ple_embedding.py", "_DecodeRows", "lookup_cpu")
+        ops.update(np=np, os=os, json=json, safe_open=safe_open)
+        # Equal-sized shards except the last, with two in the same file.
+        ends = [13, 26, 35]
+        rows = (torch.arange(35 * 16).view(-1, 16) - 120).bfloat16()
+        with tempfile.TemporaryDirectory() as folder:
+            first, last = [Path(folder) / name for name in ("a.safetensors", "b.safetensors")]
+            save_file({"s1": rows[13:26], "s0": rows[:13]}, str(first))
+            save_file({"s2": rows[26:]}, str(last))
+            table = NS(rows=len(rows), width=16, _cpu_shard_ends=np.array(ends),
+                       shards=[(first, "s0", 0, 13), (first, "s1", 13, 26), (last, "s2", 26, 35)],
+                       _cpu_shard_files={}, _decode_rows=None)
+            ids = torch.tensor([[-1, 0, 0, 12, 13, 25, 26, 34, 35]]).expand(2, -1)
+            lookup = ops["lookup_cpu"]
+            for prefetch in (False, True):
+                reader = ops["_DecodeRows"](table, prefetch)
+                try:
+                    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+                        for start, end in ((0, 35), (3, 26), (26, 40), (1, 3)):
+                            table._decode_rows = None
+                            reference = lookup(table, ids, start, end, dtype)
+                            table._decode_rows = reader
+                            actual = lookup(table, ids, start, end, dtype)
+                            self.assertTrue(torch.equal(actual, reference))
+                    with patch.object(reader, "read", side_effect=AssertionError("bulk lookup")):
+                        lookup(table, ids.repeat(10, 1), 0, 35, torch.float16)
+                    if prefetch and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+                        self.assertEqual(len(reader.hints), len(ends))
+                        files = list(reader.files.values())
+                        with patch.object(os, "posix_fadvise", side_effect=OSError("unsupported")) as advise:
+                            result = lookup(table, ids, 0, 35, torch.bfloat16)
+                        advise.assert_called_once()
+                        self.assertIsNone(reader.hints)
+                        self.assertTrue(all(f.closed for f in files))
+                        self.assertTrue(torch.equal(result[0, 1:-1], rows[ids[0, 1:-1]]))
+                finally:
+                    reader.close()
+                self.assertFalse(reader.views)
+                self.assertFalse(reader.files)
+
     def test_ple_index_weights(self):
         ops = helpers("../models/qwen4_exp/model.py", "_exact_ple_indices", "_check_loaded_ple_indices")
         restore, check = ops["_exact_ple_indices"], ops["_check_loaded_ple_indices"]
@@ -118,7 +166,7 @@ class PrecisionTest(unittest.TestCase):
         cls.bases = []
         methods = {"_make_layer_multipliers", "_make_vocab_layout", "_is_prime_64", "_nth_prime_after", "_splitmix64"}
         cls.body = [f for f in cls.body if isinstance(f, ast.Assign)
-                    or (isinstance(f, ast.FunctionDef) and f.name in methods)]
+                    or (isinstance(f, (ast.FunctionDef, ast.ClassDef)) and f.name in methods)]
         module.body = [cls]
         scope = {}
         exec(compile(module, str(path), "exec"), scope)

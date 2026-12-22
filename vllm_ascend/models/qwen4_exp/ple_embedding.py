@@ -4,6 +4,7 @@
 import ctypes
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import cast
 
@@ -32,6 +33,78 @@ from vllm_ascend.models.qwen4_exp.ple_quant import AscendPLEQuantizedEmbeddingMe
 from vllm_ascend.ops.triton.qwen4_exp import ple_lookup, ple_lookup_quantized
 
 GIB = 1 << 30
+
+
+class _DecodeRows:
+    """Read small 310P batches from the same BF16 mappings as the bulk loader."""
+
+    def __init__(self, checkpoint, prefetch):
+        self.views = [None] * len(checkpoint.shards)
+        self.hints = None
+        self.files = {}
+        self.row_bytes = checkpoint.width * 2
+        if prefetch and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+            try:
+                self.hints = self._offsets(checkpoint)
+            except (OSError, KeyError, ValueError, TypeError):
+                self._disable_hints()
+
+    def _offsets(self, checkpoint):
+        # The offsets are only hints. Values are always read through safetensors.
+        headers = {}
+        hints = []
+        for path, key, left, right in checkpoint.shards:
+            if path not in self.files:
+                file = self.files[path] = path.open("rb", buffering=0)
+                length = int.from_bytes(file.read(8), "little")
+                if not 0 < length <= 32 * 1024**2:
+                    raise ValueError("Unsupported safetensors header length")
+                headers[path] = (8 + length, json.loads(file.read(length)), os.fstat(file.fileno()).st_size)
+            base, header, size = headers[path]
+            start, end = header[key]["data_offsets"]
+            if (type(start) is not int or type(end) is not int or not 0 <= start < end <= size - base
+                    or end - start != (right - left) * self.row_bytes):
+                raise ValueError("Bad PLE byte range")
+            hints.append((self.files[path].fileno(), base + start))
+        return hints
+
+    def _disable_hints(self):
+        self.hints = None
+        for file in self.files.values():
+            file.close()
+        self.files.clear()
+
+    def close(self):
+        self.views.clear()
+        self._disable_hints()
+
+    def read(self, checkpoint, ids, vocab_start, vocab_end, dtype):
+        flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
+        owned = np.flatnonzero((flat >= max(0, vocab_start)) & (flat < min(checkpoint.rows, vocab_end)))
+        shard_ids = np.searchsorted(checkpoint._cpu_shard_ends, flat[owned], side="right")
+        indices = [(pos, s, flat[pos] - checkpoint.shards[s][2]) for pos, s in zip(owned, shard_ids)]
+        if self.hints is not None:
+            # Submit all known row ranges before the first potentially blocking access.
+            try:
+                for _, s, row in indices:
+                    fd, start = self.hints[s]
+                    os.posix_fadvise(fd, start + int(row) * self.row_bytes, self.row_bytes, os.POSIX_FADV_WILLNEED)
+            except OSError:
+                self._disable_hints()
+
+        # Use int16 views only to copy BF16 bits. Cast the assembled batch once.
+        bits = np.zeros((flat.size, checkpoint.width), dtype=np.int16)
+        for pos, s, row in indices:
+            if self.views[s] is None:
+                path, key, _, _ = checkpoint.shards[s]
+                handle = checkpoint._cpu_shard_files.get(path)
+                if handle is None:
+                    handle = safe_open(path, framework="pt", device="cpu")
+                    checkpoint._cpu_shard_files[path] = handle
+                self.views[s] = handle.get_tensor(key).view(torch.int16).numpy()
+                self.views[s].flags.writeable = False
+            bits[pos] = self.views[s][row]
+        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, checkpoint.width)
 
 
 class PLECheckpoint:
@@ -63,6 +136,7 @@ class PLECheckpoint:
             raise ValueError("PLE checkpoint shard indexes do not match split_ngram_parts")
         self.shards = []
         self._cpu_shard_files = {}
+        self._decode_rows = None
         self.width = 0
         self.rows = 0
         first_rows = 0
@@ -94,6 +168,8 @@ class PLECheckpoint:
 
     def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
         """Read only the rows owned by this ETP rank from the mapped checkpoint."""
+        if self._decode_rows is not None and ids.numel() <= 128:
+            return self._decode_rows.read(self, ids, vocab_start, vocab_end, dtype)
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
         output = torch.zeros((flat.numel(), self.width), device="cpu", dtype=dtype)
         flat_np = flat.numpy()
@@ -267,6 +343,11 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             if self._shared is not None or self._quantized:
                 raise ValueError("310P PLE requires a local BF16 safetensors table")
             self._cpu_checkpoint = PLECheckpoint(vllm_config.model_config.model)
+            lookup = os.getenv("QWEN4_PLE_LOOKUP", "prefetch")
+            if lookup not in ("legacy", "mapped", "prefetch"):
+                raise ValueError("QWEN4_PLE_LOOKUP must be legacy, mapped or prefetch")
+            if lookup != "legacy":
+                self._cpu_checkpoint._decode_rows = _DecodeRows(self._cpu_checkpoint, lookup == "prefetch")
             self.ple_external_checkpoint_names = self._cpu_checkpoint.weight_names
 
         if self._shared is not None and self._quantized:
@@ -423,6 +504,9 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         """Release after graph teardown; failed unregister remains retryable."""
         self._closing = True
         if self._cpu_checkpoint is not None:
+            if self._cpu_checkpoint._decode_rows is not None:
+                self._cpu_checkpoint._decode_rows.close()
+                self._cpu_checkpoint._decode_rows = None
             self._cpu_checkpoint._cpu_shard_files.clear()
         client = getattr(self, "_shared_client", None)
         if client is not None:
