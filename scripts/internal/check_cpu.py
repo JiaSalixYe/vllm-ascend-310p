@@ -235,6 +235,143 @@ class PrefixCacheTest(unittest.TestCase):
                 validate(cache, layout)
 
 
+class ExpertParallelTest(unittest.TestCase):
+    def test_runner_scope(self):
+        scope = helpers("worker/v2/model_runner.py", "_validate_config")
+        validate = scope["_validate_config"]
+        text = dict(model_type="qwen4_exp_text", num_experts=256, num_experts_per_tok=8)
+        parallel = dict(tensor_parallel_size=2, enable_expert_parallel=True)
+        scope["OPTIMIZED"] = False
+
+        def check(model="ascend", hf=None, **settings):
+            config = NS(use_mla=False, hf_text_config=NS(**(hf or text)), quantization=model)
+            validate(NS(model_config=config, parallel_config=NS(**(parallel | settings)),
+                        kv_transfer_config=None, speculative_config=None))
+
+        for size in (2, 4, 8, 16):
+            check(tensor_parallel_size=size)
+        for size in (1, 3, 6):
+            with self.assertRaises(ValueError):
+                check(tensor_parallel_size=size)
+        for settings in (dict(enable_eplb=True), dict(model=None),
+                         dict(hf=text | {"num_experts_per_tok": 1}),
+                         dict(hf=text | {"num_experts": 0}), dict(hf=text | {"model_type": "other"})):
+            with self.assertRaises(ValueError):
+                check(**settings)
+        with self.assertRaises(NotImplementedError):
+            check(data_parallel_size=2)
+        scope["OPTIMIZED"] = True
+        with self.assertRaises(ValueError):
+            check()
+        check(enable_expert_parallel=False)
+
+    def test_local_map_and_mask(self):
+        route = helpers("fused_moe/token_dispatcher.py", "_local_expert_routes")["_local_expert_routes"]
+        gen = torch.Generator().manual_seed(310)
+        ids = torch.rand(129, 256, generator=gen).topk(8).indices
+        ids[0] = torch.arange(8)
+        weights = torch.randn(ids.shape, generator=gen).softmax(-1).half()
+        for world in (2, 4, 8, 16):
+            for order in (torch.arange(256), torch.randperm(256, generator=gen)):
+                parts = []
+                for owned in order.chunk(world):
+                    table = torch.full((256,), -1, dtype=torch.int32)
+                    table[owned] = torch.arange(len(owned), dtype=torch.int32)
+                    local_weights, local_ids = route(weights, ids, table)
+                    active = table[ids] >= 0
+                    self.assertEqual(local_ids.dtype, torch.int32)
+                    self.assertTrue(torch.all((local_ids >= 0) & (local_ids < len(owned))))
+                    self.assertTrue(torch.equal(owned[local_ids.long()][active], ids[active]))
+                    self.assertTrue(torch.equal(local_weights, weights * active))
+                    self.assertFalse(local_ids[~active.any(-1)].any())
+                    parts.append(local_weights.float() * (1 + owned[local_ids.long()]))
+                torch.testing.assert_close(sum(parts), weights.float() * (1 + ids), atol=0, rtol=0)
+
+    def test_ep_rejects_stale_dispatcher_before_loading_experts(self):
+        scope = helpers("quantization/methods/w8a8_dynamic.py", "__init__")
+        cfg = NS(model_config=NS(dtype=torch.float16), parallel_config=NS(enable_expert_parallel=False))
+        scope.update(get_ep_group=lambda: None, get_current_vllm_config=lambda: cfg)
+        scope["__init__"](NS())
+        cfg.parallel_config.enable_expert_parallel = True
+        dispatcher = NS()
+        name = "vllm_ascend._310p.fused_moe.token_dispatcher"
+        with patch.dict(sys.modules, {name: NS(TokenDispatcherWithAllGather310=dispatcher)}):
+            with self.assertRaisesRegex(ValueError, "token_dispatcher"):
+                scope["__init__"](NS())
+            dispatcher.uses_local_expert_ids = True
+            scope["__init__"](NS())
+
+    def test_expert_dispatch_includes_unquantized_draft(self):
+        # A W8A8 target can have FP16 MTP experts. Exercise both at the
+        # actual dispatch boundary, including a rank with no local routes.
+        scope = helpers("fused_moe/token_dispatcher.py", "_local_expert_routes", "token_dispatch")
+        calls = []
+
+        def init_routing(x, ids, **kwargs):
+            calls.append((ids.clone(), kwargs))
+            rows = torch.arange(ids.numel(), dtype=torch.int32)
+            counts = torch.bincount(ids.flatten().long(), minlength=kwargs["expert_num"])
+            return x, rows, counts.cumsum(0), None
+
+        scope.update(torch_npu=NS(npu_moe_init_routing_v2=init_routing),
+                     MoETokenDispatchOutput=NS, MoEAllGatherCombineMetadata=NS)
+        dispatch = scope["token_dispatch"]
+        ids = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7], [8, 65, 96, 127, 128, 130, 176, 255]],
+                           dtype=torch.int32)
+        x = torch.ones((2, 16), dtype=torch.float16)
+        weights = torch.ones_like(ids, dtype=torch.float16)
+        layer = NS(num_experts=256, num_experts_local=256, top_k=8)
+        routing = NS(expert_map=None, apply_router_weight_on_input=False)
+        data = NS(hidden_states=x, topk_weights=weights, topk_ids=ids, routing=routing)
+        plain = dispatch(layer, data)
+        self.assertIs(plain.combine_metadata.topk_weights, weights)
+        self.assertTrue(torch.equal(calls[-1][0], ids))
+        for shards in (2, 4, 8, 16):
+            count = layer.num_experts_local = 256 // shards
+            with self.assertRaises(ValueError):
+                dispatch(layer, data)
+            routing.expert_map = torch.full((count,), -1, dtype=torch.int32)
+            with self.assertRaises(ValueError):
+                dispatch(layer, data)
+            for rank in range(shards):
+                table = torch.full((256,), -1, dtype=torch.int32)
+                table[rank * count:(rank + 1) * count] = torch.arange(count, dtype=torch.int32)
+                routing.expert_map = table
+                with self.assertRaises(ValueError):
+                    dispatch(layer, NS(**{**vars(data), "topk_ids": ids[:, :-1]}))
+                with self.assertRaises(ValueError):
+                    dispatch(layer, NS(**{**vars(data), "hidden_states": x[:1]}))
+                for quant_type in ("W8A8_DYNAMIC", "NONE"):
+                    data.quant = NS(quant_type=quant_type)
+                    result = dispatch(layer, data)
+                    sent, kwargs = calls[-1]
+                    self.assertEqual(kwargs["expert_num"], count)
+                    self.assertIs(kwargs["expert_tokens_num_flag"], True)
+                    self.assertEqual(kwargs["expert_tokens_num_type"], 0)
+                    self.assertEqual(kwargs["active_expert_range"], [0, count])
+                    self.assertEqual(result.group_list_type, 0)
+                    self.assertEqual(result.group_list.numel(), count)
+                    self.assertTrue(torch.all((sent >= 0) & (sent < count)))
+                    mask = table[ids.long()] >= 0
+                    self.assertTrue(torch.equal(table[ids.long()][mask], sent[mask]))
+                    self.assertTrue(torch.equal(result.combine_metadata.topk_weights, weights * mask))
+            routing.expert_map = None
+        self.assertEqual(len(calls), 1 + 2 * (2 + 4 + 8 + 16))
+        routing.expert_map = table
+        with patch.object(scope["torch_npu"], "npu_moe_init_routing_v2",
+                          return_value=(x, ids.flatten(), torch.tensor(0), None)):
+            with self.assertRaisesRegex(RuntimeError, "cumulative offset"):
+                dispatch(layer, data)
+
+    def test_whole_expert_projection_bands(self):
+        from qwen4_exp.execution import moe_splits
+
+        for sizes, expected in (([52, 52], (52, 52)), ([1, 3, 4], ()), ([8, 9], (8, 9)),
+                                ([81, 52], (81, 52)), ([3, 3, 52, 52], (6, 52, 52))):
+            self.assertEqual(moe_splits(sizes, sizes, [True] * len(sizes), expert_parallel=True), expected)
+        self.assertEqual(moe_splits([960, 64], [4735, 5137], [True, True], expert_parallel=True), ())
+
+
 class StableProjectionTest(unittest.TestCase):
     def test_replicated_gate(self):
         from itertools import accumulate

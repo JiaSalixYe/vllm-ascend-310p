@@ -150,7 +150,27 @@ def check_release_plugins():
     print("Release plugin entry points OK (5/5)", file=sys.stderr)
 
 
-def check_mounts(vllm, ascend, profile, entry_sha=None):
+def check_ep_mounts(ascend, manifest):
+    """Check the common dispatcher before either model can send routes to the NPU."""
+    required = {
+        "_310p/fused_moe/grouped_topk_router.py",
+        "_310p/fused_moe/token_dispatcher.py",
+        "_310p/quantization/methods/w8a8_dynamic.py",
+    }
+    for line in manifest.read_text().splitlines():
+        expected, name = line.split()
+        rel = name.removeprefix("vllm_ascend/")
+        if rel in required:
+            path = ascend / rel
+            if path.is_symlink() or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+                raise ValueError(f"Wrong EP mount: {rel}. Use the matching scripts and overlay")
+            required.remove(rel)
+    if required:
+        raise ValueError(f"Missing EP checksums: {sorted(required)}")
+    print("EP router and dispatcher mounts OK", file=sys.stderr)
+
+
+def check_mounts(vllm, ascend, profile, entry_sha=None, *, ep=False):
     for module, expected in (("vllm", vllm), ("vllm_ascend", ascend)):
         actual = package_dir(module)
         if actual != expected:
@@ -159,6 +179,8 @@ def check_mounts(vllm, ascend, profile, entry_sha=None):
         if not entry_sha:
             raise ValueError("Missing verified release entry digest")
         check_release_package(ascend, entry_sha)
+    if ep:
+        check_ep_mounts(ascend, Path("/qwen4-ep.sha256"))
     model = vllm / "models/qwen4_exp/amd/model.py"
     if not model.is_file():
         raise ValueError(f"Missing model mount: {model}")
@@ -187,6 +209,10 @@ if __name__ == "__main__":
             with open("/versions.toml", "rb") as f:
                 print(*discover(tomllib.load(f), *sys.argv[2:]), sep="\n")
         else:
-            check_mounts(Path(sys.argv[2]), Path(sys.argv[3]), *sys.argv[4:])
+            args = sys.argv[4:]
+            ep = args[-1:] == ["--ep"]
+            if ep:
+                args.pop()
+            check_mounts(Path(sys.argv[2]), Path(sys.argv[3]), *args, ep=ep)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         sys.exit(f"Image layout ({sys.argv[1]}): {error}")

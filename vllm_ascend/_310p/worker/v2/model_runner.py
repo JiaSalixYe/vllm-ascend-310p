@@ -275,10 +275,16 @@ class NPUModelRunner310V2(NPUModelRunner):
         enabled = [name for name, size in unsupported_parallel.items() if size != 1]
         if enabled:
             raise NotImplementedError(
-                f"310P model runner v2 only supports tensor parallelism; unsupported settings: {', '.join(enabled)}."
+                f"Unsupported parallel settings for 310P model runner v2: {', '.join(enabled)}."
             )
         if getattr(parallel_config, "enable_expert_parallel", False):
-            raise NotImplementedError("Expert parallelism is not supported by model runner v2 on 310P.")
+            text = getattr(model_config, "hf_text_config", None)
+            experts = getattr(text, "num_experts", 0)
+            tp = parallel_config.tensor_parallel_size
+            if (OPTIMIZED or getattr(text, "model_type", None) != "qwen4_exp_text"
+                    or model_config.quantization != "ascend" or getattr(text, "num_experts_per_tok", 0) != 8
+                    or tp < 2 or not experts or experts % tp or getattr(parallel_config, "enable_eplb", False)):
+                raise ValueError("310P EP requires generic Qwen4 W8A8, even expert sharding and no EPLB")
         if vllm_config.speculative_config is not None:
             spec = vllm_config.speculative_config
             # Bare objects (UT fixtures) and non-MTP methods are out of scope.

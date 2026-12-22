@@ -1221,6 +1221,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
             )
+            if speculative is not None and vllm_config.parallel_config.enable_expert_parallel:
+                raise ValueError("310P Qwen4 EP + MTP is disabled pending hardware validation.")
             supported_spec = speculative is None or (
                 speculative.method == "mtp"
                 and (speculative.num_speculative_tokens == 1

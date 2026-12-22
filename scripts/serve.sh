@@ -14,6 +14,8 @@ fi
 path=${QWEN4_PATH-auto}
 mtp_k=${QWEN4_MTP_K-1}
 batch_mode=${QWEN4_BATCH_MODE-native}
+ep=${QWEN4_EP-0}
+[[ $ep == 0 || $ep == 1 ]] || { echo "QWEN4_EP must be 0 or 1" >&2; exit 2; }
 prefix=${QWEN4_PREFIX_CACHING-0}
 case "$prefix" in
   0) prefix_arg=--no-enable-prefix-caching ;;
@@ -32,7 +34,7 @@ if [[ -v QWEN4_MAX_MODEL_LEN || -v QWEN4_MAX_NUM_BATCHED_TOKENS ||
   custom=true
 fi
 if [[ $path == auto ]]; then
-  if [[ $tp == 2 && $custom == false && $mtp_k == 1 && $batch_mode == native && $prefix == 0 ]]; then
+  if [[ $tp == 2 && $custom == false && $mtp_k == 1 && $batch_mode == native && $ep == 0 && $prefix == 0 ]]; then
     path=tp2
   else
     path=generic
@@ -50,11 +52,19 @@ esac
 qsa_metadata=${QWEN4_QSA_METADATA-native}
 [[ $qsa_metadata == native || ( $qsa_metadata == device && $path == generic ) ]] ||
   { echo "QWEN4_QSA_METADATA must be native or device (device requires the generic path)" >&2; exit 2; }
-mode=${QWEN4_MODE-graph-mtp}
+# EP must not inherit MTP implicitly. The draft uses a different expert
+# implementation and needs its own hardware validation.
+default_mode=graph-mtp
+if [[ $ep == 1 ]]; then default_mode=graph; fi
+mode=${QWEN4_MODE-$default_mode}
 # Resolve the legacy eager alias before validating any graph-only options.
 if [[ $path == generic && ${QWEN4_PREFILL-} == eager ]]; then
   mode=${QWEN4_MODE-eager}
   [[ $mode == eager ]] || { echo "Unset QWEN4_PREFILL before choosing a mode" >&2; exit 2; }
+fi
+if [[ $ep == 1 && $mode == *-mtp ]]; then
+  echo "EP + MTP is disabled pending hardware validation. Use QWEN4_MODE=graph or eager with EP, or disable QWEN4_EP." >&2
+  exit 2
 fi
 mtp_argmax=${QWEN4_MTP_ARGMAX-full}
 case "$mtp_argmax" in
@@ -109,6 +119,7 @@ memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
   [[ $mtp_k == 1 ]] || { echo "Use QWEN4_PATH=generic for MTP K>1" >&2; exit 2; }
   [[ $batch_mode == native ]] || { echo "Stable batches require QWEN4_PATH=generic" >&2; exit 2; }
+  [[ $ep == 0 ]] || { echo "Expert parallelism requires QWEN4_PATH=generic" >&2; exit 2; }
   [[ $prefix == 0 ]] || { echo "Prefix caching requires QWEN4_PATH=generic" >&2; exit 2; }
   [[ $custom == false ]] || { echo "Unset the scheduling overrides or use QWEN4_PATH=generic" >&2; exit 2; }
   [[ $mode == graph-mtp ]] || { echo "Use QWEN4_PATH=generic to change the decode mode" >&2; exit 2; }
@@ -153,6 +164,7 @@ elif [[ $path == generic ]]; then
     exit 2
   fi
   profile=(--max-model-len "$length" --max-num-batched-tokens "$batch")
+  if [[ $ep == 1 ]]; then profile+=(--enable-expert-parallel); fi
   if [[ $align == 1 ]]; then
     profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.AlignedPrefillScheduler)
   elif [[ $align == tail ]]; then
@@ -201,6 +213,7 @@ check_files "Overlay sources" . "$configs/overlay.sha256"
 check_files "Kernel sources" . "$configs/kernels.sha256"
 check_files "Model metadata" "$model" "$configs/model.sha256"
 checks=(--size-only --tp "$tp")
+if [[ $ep == 1 ]]; then checks+=(--ep); fi
 if [[ $path == generic ]]; then checks+=(--max-model-len "$length"); fi
 python3 scripts/internal/weights.py "$model" "${checks[@]}"
 # Generate indices only after validating the degree against the pinned model.
@@ -264,6 +277,8 @@ if [[ $profile_name == release ]]; then
   mounts+=(--mount "type=bind,src=$out/ascend,dst=$ascend_pkg,readonly")
 fi
 while read -r rel; do
+  # Keep the image's original dispatcher on both non-EP paths.
+  if [[ $ep == 0 && $rel == vllm_ascend/_310p/fused_moe/token_dispatcher.py ]]; then continue; fi
   test -e "$PWD/$rel"
   mounts+=(-v "$PWD/$rel:$ascend_pkg/${rel#vllm_ascend/}:ro")
 done < "$configs/mounts.txt"
@@ -284,6 +299,11 @@ if [[ $profile_name == release ]]; then
          -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e OMP_NUM_THREADS=1)
 fi
 layout_args=("${entry_sha[@]}")
+if [[ $ep == 1 ]]; then
+  # Validate the files the container sees, including nested release binds.
+  probe+=(-v "$configs/overlay.sha256:/qwen4-ep.sha256:ro")
+  layout_args+=(--ep)
+fi
 params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_limit 8)"
         --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1

@@ -278,6 +278,28 @@ esac
         self.prepare("armv7l", "main", "--image-only", status=1)
         self.assertFalse(self.log.read_text())
 
+    def test_ep_mounts_need_both_expert_paths(self):
+        package = self.work / "vllm_ascend"
+        manifest = ROOT / "configs/overlay.sha256"
+        for rel in ("_310p/fused_moe/grouped_topk_router.py", "_310p/fused_moe/token_dispatcher.py",
+                    "_310p/quantization/methods/w8a8_dynamic.py"):
+            path = package / rel
+            path.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copyfile(ROOT / "vllm_ascend" / rel, path)
+        layout.check_ep_mounts(package, manifest)
+        stale = self.work / "stale.sha256"
+        stale.write_text("".join(line for line in manifest.read_text().splitlines(keepends=True)
+                                 if not line.endswith("/token_dispatcher.py\n")))
+        with self.assertRaisesRegex(ValueError, "Missing EP checksums"):
+            layout.check_ep_mounts(package, stale)
+        dispatcher = package / "_310p/fused_moe/token_dispatcher.py"
+        dispatcher.write_text("# stale package\n")
+        with self.assertRaisesRegex(ValueError, "Wrong EP mount"):
+            layout.check_ep_mounts(package, manifest)
+        dispatcher.unlink()
+        with self.assertRaisesRegex(ValueError, "Wrong EP mount"):
+            layout.check_ep_mounts(package, manifest)
+
     def test_cann_native_layout(self):
         with patch("platform.machine", return_value="aarch64"):
             (self.work / "x86_64-linux/devlib").mkdir(parents=True)

@@ -55,6 +55,14 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         self.ep_group = get_ep_group()
         vllm_config = get_current_vllm_config()
         self.in_dtype = vllm_config.model_config.dtype
+        self._ep = vllm_config.parallel_config.enable_expert_parallel
+        if self._ep:
+            # Manual installs can miss the separate override for the FLOAT
+            # draft. Fail while loading, before any routing kernel runs.
+            from vllm_ascend._310p.fused_moe.token_dispatcher import TokenDispatcherWithAllGather310
+
+            if not getattr(TokenDispatcherWithAllGather310, "uses_local_expert_ids", False):
+                raise ValueError("Qwen4 EP requires the matching 310P token_dispatcher.py overlay")
 
     def get_weight(
         self, num_experts: int, intermediate_size_per_partition: int, hidden_sizes: int, params_dtype: torch.dtype
@@ -94,6 +102,18 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         topk_weights = topk_weights.to(self.in_dtype)
+        if self._ep:
+            from vllm_ascend._310p.fused_moe.moe_comm_method import AllGatherCommImpl310
+
+            expert_map = layer.ascend_expert_map
+            count = layer.w13_weight.shape[0]
+            if (not isinstance(_EXTRA_CTX.moe_comm_method, AllGatherCommImpl310)
+                    or layer.moe_config.is_sequence_parallel or layer.apply_router_weight_on_input
+                    or not count or layer.w2_weight.shape[0] != count
+                    or expert_map is None or expert_map.device != topk_ids.device
+                    or expert_map.shape != (count * self.ep_group.world_size,)):
+                raise ValueError("Qwen4 EP requires the 310P AllGather strategy and an even local expert map")
+
         if (STABLE_BATCH and not torch.compiler.is_compiling() and x.ndim == 2 and x.shape[0] > 8
                 and topk_ids.shape == topk_weights.shape == (x.shape[0], 8)
                 and layer.ascend_pertoken_scale is None and layer.ascend_mc2_mask is None):

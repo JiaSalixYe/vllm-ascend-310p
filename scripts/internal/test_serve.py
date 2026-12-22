@@ -81,6 +81,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert small.count("--cpus=1 ") == 1 + int(release)
         assert "--cpus=2 " not in small and "--cpus=8 " not in small
         for invalid in ("", "2", "-1", "true", "1+0"):
+            run(model, EP=invalid, status=2, error="QWEN4_EP")
             run(model, PREFIX_CACHING=invalid, status=2, error="QWEN4_PREFIX_CACHING")
         run(model, route="tp2", PREFIX_CACHING="1", status=2, error="Prefix caching")
         cached = run(model, PREFIX_CACHING="1")
@@ -89,7 +90,20 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "UnpaddedPrefillScheduler" in run(model, MAX_NUM_SEQS="4")
         assert "--scheduler-cls" not in run(model, MAX_NUM_SEQS="4", mode="eager")
         assert "--no-enable-prefix-caching" not in cached
-        ordinary = run(model)
+        run(model, route="tp2", EP="1", status=2, error="Expert parallelism")
+        run(model, tp="3", EP="1", status=2, error="distribute 256 experts")
+        dispatcher = "/_310p/fused_moe/token_dispatcher.py"
+        ordinary = run(model, EP="0")
+        assert "--no-enable-prefix-caching" in ordinary and "--enable-prefix-caching" not in ordinary
+        expert = run(model, EP="1")
+        assert "QWEN4_PATH=tp2" in ordinary and dispatcher not in ordinary
+        assert "QWEN4_PATH=generic" in expert and dispatcher in expert
+        assert "--speculative-config" not in expert and "--compilation-config" in expert
+        check = run(model, "--check", EP="1", mode="graph")
+        assert "--runtime=ascend" not in check and dispatcher in check
+        assert "/qwen4-ep.sha256:ro" in check and check.rstrip().splitlines()[-2].endswith(" --ep")
+        assert "/qwen4-ep.sha256" not in ordinary
+        assert dispatcher not in run(model, route="generic")
         assert "QWEN4_QSA_METADATA=" not in ordinary
         assert ordinary.count("QWEN4_PLE_INDICES=exact") == 1
         for selected in ("tp2", "generic"):
@@ -251,10 +265,19 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "--num-gpu-blocks-override" not in run(model, tp=tp, NUM_GPU_BLOCKS="auto")
             assert "P29_BATCH=1" not in multi and "QWEN4_PREFILL=generic" in multi
             assert "--enable-expert-parallel" not in multi
+            for mode in ("eager", "graph"):
+                ep = run(model, tp=tp, route=route, mode=mode, EP="1", BATCH_MODE="stable")
+                assert ep.count("--enable-expert-parallel") == 1 and "QWEN4_PATH=generic" in ep
+                assert "--speculative-config" not in ep
+                assert "--no-enable-prefix-caching" in ep and dispatcher in ep
+            for mode in ("graph-mtp", "eager-mtp"):
+                run(model, tp=tp, route=route, mode=mode, EP="1", status=2, error="EP + MTP is disabled")
+                run(model, "--check", tp=tp, route=route, mode=mode, EP="1", PREFIX_CACHING="1",
+                    MTP_K="2", status=2, error="EP + MTP is disabled")
             combined = run(model, tp=tp, route=route, mode="graph-mtp", PREFIX_CACHING="1",
                            MTP_K="2", MTP_DRAFT="graph", GDN_ALIGN="tail")
             assert combined.count("--enable-prefix-caching") == 1 and "--no-enable-prefix-caching" not in combined
-            assert "--enable-expert-parallel" not in combined
+            assert "--enable-expert-parallel" not in combined and dispatcher not in combined
             assert "TailAlignedPrefillScheduler" in combined and "QWEN4_MTP_PREPARE=npu" in combined
             assert "--memory=18g --memory-swap=18g" in multi
             for mode in ("graph-mtp", "graph", "eager-mtp", "eager"):

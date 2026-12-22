@@ -1,5 +1,6 @@
 vllm_ascend/_310p/ops/fla/chunk_gated_delta_rule.py
 vllm_ascend/_310p/fused_moe/grouped_topk_router.py
+vllm_ascend/_310p/fused_moe/token_dispatcher.py
 vllm_ascend/_310p/models
 vllm_ascend/_310p/attention/gdn_310.py
 vllm_ascend/_310p/kv_block_zeroer.py

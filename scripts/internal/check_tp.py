@@ -129,6 +129,39 @@ def check_ple(group, rank, world):
         torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
 
+def check_experts(group, rank, world):
+    """Every selected expert must contribute exactly once, even for an idle rank."""
+    route = helpers("fused_moe/token_dispatcher.py", "_local_expert_routes")["_local_expert_routes"]
+    total, top = 256, 8
+    count = total // world
+    for cyclic in (False, True):
+        owners = torch.arange(total)
+        owned = owners[rank::world] if cyclic else owners.split(count)[rank]
+        table = torch.full((total,), -1, dtype=torch.int32)
+        table[owned] = torch.arange(count, dtype=torch.int32)
+        for n in (1, 3, 8, 128, 1024):
+            # Row 0 routes only to rank 0. The last row routes to the last rank.
+            ids = (torch.arange(n * top).reshape(n, top) * 127 + 5) % total
+            ids[0] = torch.arange(top) * (world if cyclic else 1)
+            if n > 1:
+                ids[-1] = total - 1 - ids[0]
+            # Integers keep the sum exactly representable in FP32.
+            weights = torch.arange(1, top + 1).float().expand(n, -1).clone()
+            local_weights, local_ids = route(weights, ids.int(), table)
+            valid = table[ids] >= 0
+            assert local_ids.dtype == torch.int32 and local_ids.shape == ids.shape
+            assert local_ids.min() >= 0 and local_ids.max() < count
+            assert torch.equal(local_ids[valid], table[ids][valid])
+            assert torch.equal(local_weights, weights * valid)
+            assert torch.equal(weights[0], torch.arange(1, top + 1).float())
+            hits = valid.int()
+            partial = (local_weights * (1 + owned[local_ids.long()])).sum(-1)
+            dist.all_reduce(hits, group=group)
+            dist.all_reduce(partial, group=group)
+            assert torch.equal(hits, torch.ones_like(hits))
+            torch.testing.assert_close(partial, (weights * (1 + ids)).sum(-1), atol=0, rtol=0)
+
+
 def check_draft_pairs(group, rank, world):
     """Exchange only (score, global index), including ties and padded rows."""
     width = 248320 // world
@@ -167,6 +200,7 @@ def worker(rank, world):
             check_groups(dist.group.WORLD, 65536 - 512, 512, (0,))
         check_packed(dist.group.WORLD, rank, world)
         check_ple(dist.group.WORLD, rank, world)
+        check_experts(dist.group.WORLD, rank, world)
         check_draft_pairs(dist.group.WORLD, rank, world)
         dist.barrier()
     finally:
@@ -182,4 +216,4 @@ if __name__ == "__main__":
     torch.testing.assert_close(torch.zeros(1), torch.zeros(1))
     world = int(sys.argv[1])
     mp.start_processes(worker, args=(world,), nprocs=world, start_method="fork")
-    print(f"PASS: TP{world} CPU/Gloo, ordered Top512 IDs, packed attention, cache writes, PLE and draft pairs")
+    print(f"PASS: TP{world} CPU/Gloo, ordered Top512 IDs, packed attention, cache writes, PLE, EP and draft pairs")
