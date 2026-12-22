@@ -15,8 +15,9 @@
 
 """Ascend wrappers for the upstream Qwen4Exp model implementation."""
 
+import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from functools import lru_cache
 from itertools import islice
 from typing import TYPE_CHECKING
@@ -118,6 +119,62 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 
 # The upstream decoder resolves this module global when it creates each PLE.
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
+
+
+def _exact_ple_indices(backbone, weights, expected=None):
+    """Accept exact integers or their BF16 rounding, never use the rounded numbers as indices."""
+    config = backbone.config
+    if len(config.ple_layer_ids) != 1 or not 1 <= config.ple_layer_ids[0] <= len(backbone.layers):
+        raise ValueError("Exact PLE indices require the pinned single PLE layer")
+    layer = backbone.layers[config.ple_layer_ids[0] - 1].ple
+    embedding = layer.ple_embedding
+    table = embedding.ngram_embedding._cpu_checkpoint
+    if table is None or not table.prefix.endswith(".ngram_embedding"):
+        raise ValueError("Exact PLE indices require the local PLE checkpoint")
+
+    # Use the same integer constructors as the pinned model. The W8A8
+    # checkpoint stores these persistent int64 buffers as floating point.
+    multipliers = embedding._make_layer_multipliers(
+        ngram_size=embedding.ngram_size, unigram_vocab_size=embedding.unigram_vocab_size,
+        seed=int(getattr(config, "seed", 1234)), ple_dense_layer_id=layer.ple_dense_layer_id,
+    )
+    sizes, offsets, rows = embedding._make_vocab_layout(
+        ngram_vocab_size_base=int(config.ngram_vocab_size_base),
+        ngram_heads=embedding.ngram_heads, ple_dense_layer_id=layer.ple_dense_layer_id,
+    )
+    divisor = int(config.make_ngram_vocab_size_divisible_by)
+    if divisor <= 0 or table.rows != (rows + divisor - 1) // divisor * divisor:
+        raise ValueError("PLE table size does not match the reconstructed index layout")
+    prefix = table.prefix.removesuffix("ngram_embedding")
+    values = {prefix + "layer_multipliers": multipliers,
+              prefix + "ngram_heads_vocab_sizes": sizes, prefix + "ngram_heads_offsets": offsets}
+    seen = set()
+    for name, tensor in weights:
+        if name in values:
+            exact = tensor.new_tensor(values[name], dtype=torch.long)
+            if (name in seen or tensor.dtype not in (torch.bfloat16, torch.long)
+                    or not torch.equal(exact.to(tensor.dtype), tensor)):
+                raise ValueError(f"Unexpected or duplicate PLE index buffer: {name}")
+            seen.add(name)
+            tensor = exact
+        yield name, tensor
+    if seen != values.keys():
+        raise ValueError(f"Incomplete PLE index buffers: {sorted(values.keys() - seen)}")
+    if expected is not None:
+        expected.update({name.removeprefix(prefix): list(data) for name, data in values.items()})
+
+
+def _check_loaded_ple_indices(backbone, expected):
+    """Verify the three live buffers once, after the upstream loader has consumed the iterator."""
+    if set(expected) != {"layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"}:
+        raise ValueError("PLE index loader did not finish")
+    embedding = backbone.layers[backbone.config.ple_layer_ids[0] - 1].ple.ple_embedding
+    for name, values in expected.items():
+        actual = getattr(embedding, name, None)
+        if (not isinstance(actual, torch.Tensor) or actual.dtype != torch.long
+                or actual.detach().cpu().tolist() != values):
+            raise ValueError(f"Loaded PLE index buffer differs from the integer layout: {name}")
+    print("QWEN4_PLE_INDICES exact (3 validated buffers)", flush=True)
 
 
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
@@ -445,6 +502,20 @@ class AscendQwen4ExpForConditionalGeneration(
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
         shared_ple_config(vllm_config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if not is_310p():
+            return super().load_weights(weights)
+        mode = os.getenv("QWEN4_PLE_INDICES", "exact")
+        if mode not in ("exact", "checkpoint"):
+            raise ValueError("QWEN4_PLE_INDICES must be checkpoint or exact")
+        backbone = self.language_model.model
+        if mode == "checkpoint" or not getattr(backbone.config, "ple_layer_ids", None):
+            return super().load_weights(weights)
+        expected = {}
+        loaded = super().load_weights(_exact_ple_indices(backbone, weights, expected))
+        _check_loaded_ple_indices(backbone, expected)
+        return loaded
 
     def process_weights_after_loading(self) -> None:
         parent_hook = getattr(super(), "process_weights_after_loading", None)

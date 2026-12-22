@@ -22,6 +22,9 @@ if [[ $path == auto ]]; then
 fi
 seqs=${QWEN4_MAX_NUM_SEQS-1}
 mode=${QWEN4_MODE-graph-mtp}
+ple_indices=${QWEN4_PLE_INDICES-exact}
+[[ $ple_indices == checkpoint || $ple_indices == exact ]] ||
+  { echo "QWEN4_PLE_INDICES must be checkpoint or exact" >&2; exit 2; }
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
   [[ $custom == false ]] || { echo "Unset the scheduling overrides or use QWEN4_PATH=generic" >&2; exit 2; }
@@ -183,7 +186,11 @@ params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_l
         -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 -e OMP_NUM_THREADS=1 -e HOME=/tmp
         -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1
         -e QWEN4_PATH="$path" -e QWEN4_TP="$tp" -e QWEN4_PREFILL="$prefill"
+        -e QWEN4_PLE_INDICES="$ple_indices"
         "${mounts[@]}")
+if [[ $ple_indices == checkpoint ]]; then
+  echo "Warning: using rounded PLE indices for historical comparisons. This changes lookup rows." >&2
+fi
 if [[ $path == tp2 ]]; then
   params+=(-e P29_BATCH=1)
 else

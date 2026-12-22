@@ -52,6 +52,121 @@ def helpers(path, *names):
 
 
 class PrecisionTest(unittest.TestCase):
+    def test_ple_index_weights(self):
+        ops = helpers("../models/qwen4_exp/model.py", "_exact_ple_indices", "_check_loaded_ple_indices")
+        restore, check = ops["_exact_ple_indices"], ops["_check_loaded_ple_indices"]
+        # Construct two different table sizes that become identical after BF16 rounding.
+        multipliers, sizes, offsets = [2**41 + 155, 2**35 + 321], [1027, 1028], [0, 1027]
+        prefix = "model.layers.0.ple.ple_embedding."
+        config = NS(ple_layer_ids=[1], ngram_vocab_size_base=1024, make_ngram_vocab_size_divisible_by=16)
+        table = NS(prefix=prefix + "ngram_embedding", rows=2064)
+        embedding = NS(ngram_embedding=NS(_cpu_checkpoint=table), ngram_size=2, ngram_heads=2,
+                       unigram_vocab_size=32000, _make_layer_multipliers=lambda **kw: multipliers,
+                       _make_vocab_layout=lambda **kw: (sizes, offsets, sum(sizes)))
+        layer = NS(ple_dense_layer_id=0, ple_embedding=embedding)
+        backbone = NS(config=config, layers=[NS(ple=layer)])
+        source = {prefix + "layer_multipliers": torch.tensor(multipliers),
+                  prefix + "ngram_heads_vocab_sizes": torch.tensor(sizes),
+                  prefix + "ngram_heads_offsets": torch.tensor(offsets)}
+        items = [(name, value.bfloat16()) for name, value in source.items()]
+        self.assertEqual(*items[1][1].tolist())
+        unrelated = ("model.layers.0.other.layer_multipliers", torch.ones(2))
+        for data in (items, list(source.items())):
+            result = dict(restore(backbone, iter([*reversed(data), unrelated])))
+            self.assertIs(result[unrelated[0]], unrelated[1])
+            for name, value in source.items():
+                self.assertEqual(result[name].dtype, torch.long)
+                self.assertTrue(torch.equal(result[name], value))
+        for bad in [items[:2], items + items[:1]] + [
+            [(items[0][0], value), *items[1:]] for value in (
+                torch.zeros(2, dtype=torch.bfloat16), items[0][1].float(), items[0][1][:1],
+            )
+        ]:
+            with self.assertRaises(ValueError):
+                list(restore(backbone, iter(bad)))
+        expected = {}
+        for name, value in restore(backbone, iter(items), expected):
+            setattr(embedding, name.removeprefix(prefix), value)
+        check(backbone, expected)
+        with self.assertRaisesRegex(ValueError, "did not finish"):
+            check(backbone, {})
+        for name in expected:
+            original = getattr(embedding, name)
+            for bad in (original + 1, original.bfloat16(), original[:1], None):
+                setattr(embedding, name, bad)
+                with self.assertRaisesRegex(ValueError, name):
+                    check(backbone, expected)
+            setattr(embedding, name, original)
+        table.rows += 16
+        with self.assertRaisesRegex(ValueError, "table size"):
+            list(restore(backbone, iter(items)))
+        config.ple_layer_ids = [0]
+        with self.assertRaisesRegex(ValueError, "single PLE layer"):
+            list(restore(backbone, iter(items)))
+
+    def test_pinned_ple_addresses(self):
+        """Exercise the image's integer constructors and the 310P lookup without model files."""
+        import ast
+        import hashlib
+        import importlib.util
+        import struct
+
+        package = Path(importlib.util.find_spec("vllm").origin).parent
+        path = package / "models/qwen4_exp/amd/ple_layer.py"
+        module = ast.parse(path.read_text())
+        cls = next(c for c in module.body if isinstance(c, ast.ClassDef) and c.name == "Qwen4ExpNGramEmbedding")
+        cls.bases = []
+        methods = {"_make_layer_multipliers", "_make_vocab_layout", "_is_prime_64", "_nth_prime_after", "_splitmix64"}
+        cls.body = [f for f in cls.body if isinstance(f, ast.Assign)
+                    or (isinstance(f, ast.FunctionDef) and f.name in methods)]
+        module.body = [cls]
+        scope = {}
+        exec(compile(module, str(path), "exec"), scope)
+        embedding = scope[cls.name]()
+        prefix = "language_model.model.layers.1.ple.ple_embedding."
+        table = NS(prefix=prefix + "ngram_embedding", rows=160003584)
+        embedding.ngram_embedding = NS(_cpu_checkpoint=table)
+        embedding.ngram_size, embedding.ngram_heads, embedding.unigram_vocab_size = 3, 16, 248320
+        config = NS(ple_layer_ids=[2], ngram_vocab_size_base=10000000, make_ngram_vocab_size_divisible_by=512)
+        layer = NS(ple_dense_layer_id=0, ple_embedding=embedding)
+        backbone = NS(config=config, layers=[None, NS(ple=layer)])
+        names = ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")
+        mult = embedding._make_layer_multipliers(ngram_size=3, unigram_vocab_size=248320, seed=1234,
+                                                ple_dense_layer_id=0)
+        sizes, offsets, _ = embedding._make_vocab_layout(ngram_vocab_size_base=10000000, ngram_heads=16,
+                                                         ple_dense_layer_id=0)
+        # SHA-256 of the original Qwen4-35B-A3B int64 buffers, concatenated in names order.
+        digest = hashlib.sha256(struct.pack("<35q", *mult, *sizes, *offsets)).hexdigest()
+        self.assertEqual(digest, "e5fac3c9bab8aea3d2d050b754550362f29d89ebfc860823f98ca04c0fcfd4c6")
+        rounded = [torch.tensor(x).bfloat16() for x in (mult, sizes, offsets)]
+        restore = helpers("../models/qwen4_exp/model.py", "_exact_ple_indices")["_exact_ple_indices"]
+        loaded = dict(restore(backbone, zip((prefix + key for key in names), rounded)))
+        lookup = helpers("models/qwen4_exp/ple.py", "ple_ngram_ids")["ple_ngram_ids"]
+        eos = 248044
+        tokens = torch.randint(248320, (4096,), generator=torch.Generator().manual_seed(310))
+        tokens[:5] = torch.tensor([0, 248319, eos, 1, 2])
+        starts = torch.tensor([0, 17, len(tokens)])
+        history = torch.tensor([[eos, eos], [7, 8]])
+        params = [loaded[prefix + key] for key in names]
+        actual = lookup(tokens, starts, history, *params, eos, 8)
+        old = lookup(tokens, starts, history, *(x.long() for x in rounded), eos, 8)
+        self.assertTrue(all(len(col.unique()) <= 153 for col in old.T))
+        self.assertTrue(all(len(col.unique()) > 4000 for col in actual.T))
+        # Independent scalar oracle, including EOS and the boundary between packed requests.
+        expected = []
+        for start, end, (prev2, prev) in zip(starts.tolist(), starts[1:].tolist(), history.tolist()):
+            for token in tokens[start:end].tolist():
+                pair = token * mult[0] ^ prev * mult[1]
+                triple = pair ^ (eos if prev == eos else prev2) * mult[2]
+                expected.append([offset + (pair if h < 8 else triple) % sizes[h] for h, offset in enumerate(offsets)])
+                prev2, prev = prev, token
+        torch.testing.assert_close(actual, torch.tensor(expected), rtol=0, atol=0)
+        # Continue one request in a new chunk, including a split immediately after EOS.
+        for split, end in ((3, 17), (1024, len(tokens))):
+            tail = lookup(tokens[split:end], torch.tensor([0, end - split]),
+                          tokens[split - 2:split].reshape(1, 2), *params, eos, 8)
+            torch.testing.assert_close(tail, actual[split:end], rtol=0, atol=0)
+
     def test_router_rounding(self):
         f = helpers("fused_moe/grouped_topk_router.py", "_p96_rounded", "_qwen4_top8")
         rng = torch.Generator().manual_seed(96)

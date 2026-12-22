@@ -80,6 +80,14 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         small = run(model, cpus=1)
         assert small.count("--cpus=1 ") == 1 + int(release)
         assert "--cpus=2 " not in small and "--cpus=8 " not in small
+        for selected in ("tp2", "generic"):
+            opts = run(model, route=selected)
+            assert opts.count("QWEN4_PLE_INDICES=exact") == 1 and "QWEN4_PATH=" + selected in opts
+            assert opts == run(model, route=selected, PLE_INDICES="exact")
+            legacy = run(model, route=selected, PLE_INDICES="checkpoint", error="rounded PLE indices")
+            assert legacy == opts.replace("QWEN4_PLE_INDICES=exact", "QWEN4_PLE_INDICES=checkpoint")
+        for invalid in ("", "1", "auto"):
+            run(model, PLE_INDICES=invalid, status=2, error="QWEN4_PLE_INDICES")
         run(model, prefill="unknown", status=2)
         for bad in ("", "0", "1", "3", "6", "08", "12", "32", "-2", "2+2"):
             run(model, tp=bad, status=2)
