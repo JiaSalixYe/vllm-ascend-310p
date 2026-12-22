@@ -13,9 +13,91 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from scripts.internal import artifacts, build, layout, release
+from scripts.internal import artifacts, bench_hccl, build, layout, release
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class HcclTests(unittest.TestCase):
+    def test_tp_shapes(self):
+        for tp in (2, 4, 8, 16):
+            sizes = {name: (op, dtype, count) for name, op, dtype, count in bench_hccl.cases(tp)}
+            self.assertEqual(sizes["draft_pair"], ("all_gather", "float32", 2))
+            self.assertEqual(sizes["draft_logits"], ("all_gather", "float16", 248320 // tp))
+            self.assertEqual(sizes["qsa_2048"], ("all_gather", "int32", 2048 * 512 // tp))
+            for k in range(8):
+                for concurrency in (1, 4):
+                    n = (k + 1) * concurrency
+                    self.assertEqual(sizes[f"hidden_{n}"], ("all_reduce", "float16", n * 2048))
+            self.assertEqual(len(sizes), len(list(bench_hccl.cases(tp))))
+        self.assertEqual(bench_hccl.summary([5, 1, 3]), {"p50": 3, "p95": 5, "p100": 5})
+
+    @staticmethod
+    def wall_rows(tp, p50):
+        return [dict(case=name, op=op, tp=tp, dtype=dtype,
+                     input_bytes=count * (2 if dtype == "float16" else 4),
+                     timer="npu_event", warmup=5, samples=32, repeats=10,
+                     wall_us=dict(p50=p50, p95=20, p100=25),
+                     slowest_us=dict(p50=1, p95=2, p100=3))
+                for name, op, dtype, count in bench_hccl.cases(tp)]
+
+    def test_hccl_offline_summary(self):
+        cmd = [ROOT / "scripts/bench_hccl.sh", "--summary"]
+        with tempfile.TemporaryDirectory() as folder:
+            # Both the executable and the log may be outside the working directory.
+            for filename, tp, median in (("a.log", 2, 5), ("b.log", 8, 12)):
+                records = self.wall_rows(tp, median)
+                with (Path(folder) / filename).open("w") as log:
+                    print("private startup message", file=log)
+                    for record in reversed(records):
+                        print(json.dumps(record), file=log)
+                cmd.append(filename)
+                out = subprocess.check_output(cmd, text=True, cwd=folder)
+                self.assertNotIn("private", out)
+                self.assertIn("TP2 p50", out)
+                self.assertIn("draft_logits", out)
+                self.assertEqual(out.count("hidden_"), 17)
+            self.assertIn("TP8 p50", out)
+            self.assertRegex(out, r"draft_pair +5.000 +20.000 +12.000 +20.000 +\+7.000")
+            (Path(folder) / "b.log").write_text('{"case": "private truncated log')
+            proc = subprocess.run(cmd, capture_output=True, text=True, cwd=folder)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("private", proc.stderr + proc.stdout)
+            self.assertFalse(proc.stdout)
+
+    def test_hccl_rejects_incompatible_logs(self):
+        rows = self.wall_rows(4, 2)
+        for bad in [[], rows[1:], rows + rows] + [
+            [dict(rows[0], **change), *rows[1:]] for change in (
+                dict(op="all_gather"), dict(tp=8), dict(input_bytes=1), dict(repeats=7),
+                dict(wall_us=dict(p50=float("nan"), p95=2, p100=3)),
+                dict(wall_us=dict(p50=3, p95=2, p100=3)),
+                dict(wall_us=dict(p50=False, p95=2, p100=3)),
+            )
+        ]:
+            with self.assertRaises(ValueError):
+                bench_hccl.read_wall(map(json.dumps, bad))
+
+    def test_device_check(self):
+        info = """| 0 310P3 | OK | NA 35 |
+| 0 2 | 0000:01:00.0 | 0 100 / 42000 |
+| 0 310P3 | OK | NA 36 |
+| 1 3 | 0000:01:00.0 | 0 200 / 42000 |
+| No running processes found in NPU 0 |"""
+        bench_hccl.check_idle(info, ["2", "3"])
+        for bad in ("", info + "\n| 0 1 | 123 | python |", info.replace("OK", "Warning"),
+                    info + "\n" + info.replace("0 100", "3 100"),
+                    info.replace("0 200", "2 200"), info.replace("42000", "3000"),
+                    info.replace("NA 35", "NA 80"), info.replace("NA 36", "NA NA")):
+            with self.assertRaises(SystemExit):
+                bench_hccl.check_idle(bad, ["2", "3"])
+        with self.assertRaises(SystemExit):
+            bench_hccl.check_idle(info, ["0", "1"])
+
+    def test_bad_devices(self):
+        for ids in ("", "0", "0,0", "0,-1", "0,1,", "0,01"):
+            result = subprocess.run([ROOT / "scripts/bench_hccl.sh", ids], capture_output=True)
+            self.assertEqual(result.returncode, 2)
 
 
 class PlatformTests(unittest.TestCase):
@@ -54,6 +136,33 @@ esac
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stdout.strip()
+
+    def test_hccl_probe_is_bounded_and_native(self):
+        self.stub("python3", 'test "$*" = "-B scripts/internal/bench_hccl.py --check 1,3,5,7 15"')
+        self.stub("nproc", 'echo "$CORES"')
+        self.stub("docker", """
+case "$1 $2" in
+  'image inspect') echo "$LOCAL_PLATFORM" ;;
+  'run --rm')
+    test "$DOCKER_DEFAULT_PLATFORM" = "$LOCAL_PLATFORM"
+    case "$*" in
+      *--runtime=ascend*) echo "$*" ;;
+      *) printf "%s\\n" /custom/vllm /other/vllm_ascend /src-tree/csrc/build /other/vllm_ascend/_cann_ops_custom/vendors/alt/kernel/ascend310p ;;
+    esac ;;
+  *) exit 2 ;;
+esac
+""")
+        for machine, arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"], MACHINE=machine,
+                       LOCAL_PLATFORM=f"linux/{arch}", QWEN4_IMAGE="release", CORES="16")
+            args = subprocess.check_output(["scripts/bench_hccl.sh", "1,3,5,7"], cwd=ROOT, text=True, env=env)
+            for option in ("--pull=never", "--network none", "--cpus=5", "ASCEND_VISIBLE_DEVICES=1,3,5,7",
+                           "--memory=15g --memory-swap=15g", "--entrypoint timeout",
+                           "--kill-after=15s 300s python3 -B /bench_hccl.py 4"):
+                self.assertIn(option, args)
+            env["CORES"] = "2"
+            args = subprocess.check_output(["scripts/bench_hccl.sh", "1,3,5,7"], cwd=ROOT, text=True, env=env)
+            self.assertIn("--cpus=2", args)
 
     def test_docker_cpu_limits(self):
         self.stub("nproc", """

@@ -10,3 +10,6 @@ __pycache__/
 
 # Local accuracy runs (token IDs, log probabilities, reports)
 /results/accuracy/
+
+# Local HCCL reports
+/results/hccl/
