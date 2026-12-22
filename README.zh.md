@@ -17,7 +17,7 @@
 | x86-64 双芯 | 默认 TP2 专用路径，P96 | 默认镜像已实测推理与性能 |
 | [通用多芯](docs/deployment.md#multi-chip) | 设 `QWEN4_TP=4`、`8` 或 `16`，按芯片数计算 | 两套镜像均通过离线预检。实机仅测过 `QWEN4_PATH=generic` 强制通用 TP2 |
 | [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | 已在 ARM64 虚拟机验证 release 无卡部署，未验证 ARM 实机推理 |
-| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | 准备前执行 `export QWEN4_IMAGE=release`，脚本自动准备源码 | x86-64 已构建并通过预检，双芯推理回归在最近一次 GDN 修复前完成 |
+| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | 准备前执行 `export QWEN4_IMAGE=release`，脚本自动准备源码 | x86-64 通用 TP2 已实测 K=3、目标和草稿图回放、四并发 |
 
 ### 快速开始
 
@@ -38,13 +38,24 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 升级后重新执行准备步骤。通用路径默认每条请求 9,216 tokens、每轮调度 256 tokens、单序列。[上下文、Prefill 分块和并发数](docs/deployment.md#scheduling)均可配置。多请求合批时自动使用 eager。可选的 [P101](docs/deployment.md#选择运行模式) 仅适用于默认镜像的专用 TP2，需要额外的 CANN 源码。
 
+专用和通用路径现在都默认[恢复 PLE 查表索引并预读小批量数据](docs/deployment.md#ple-indices)。指定的 W8A8 权重中，35 个整数有 34 个丢失了精度。启动时每个进程都会根据模型配置重建并核对这些值，无需另下权重。生成内容和首次请求的读盘量可能变化。设置 `QWEN4_PLE_LOOKUP=mapped` 可以关闭预读并保留正确索引。仅在复现历史查表行为时设置 `QWEN4_PLE_INDICES=checkpoint QWEN4_PLE_LOOKUP=legacy`。
+
+通用路径可[设置 MTP 草稿数](docs/deployment.md#解码模式)，默认 K=1。想试 K=2，可以在启动命令前加 `QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2`。K=2～7 是实验选项。请用自己的输入比较速度，更多草稿也会增加计算量。多芯部署前可以[单独测试芯片间通信](docs/deployment.md#单独检查多芯通信)。
+
+通用路径还提供[专家并行](docs/deployment.md#generic-ep)和[前缀缓存](docs/deployment.md#generic-prefix)两个实验选项，默认都关闭。复现原有精度时请保持 EP 关闭。前缀复用尚待真机验证。开启 EP 时默认使用 `graph`，当前禁止同时开启 MTP。
+
 ### 实测与限制
 
-在一张 Atlas 300I Duo 上用默认镜像强制走[通用 TP2](docs/deployment.md#generic-tp2-test)，[e5d2686b8](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/e5d2686b88549ae41466dab495e03ad9831f670a) 的 64K 中文检索（65,280 输入、21 输出）首包为 **115.48 秒**，折算 Prefill **565.29 tokens/s**，比第一轮同配置高 6.01%。另测 7,936 输入、256 输出的续写，Decode 为 **29.40 tokens/s**。四条短请求同时运行时，输出与串行逐 token 一致。
+[12 月 23 日双芯实测](docs/performance.md#release-ab) · [受测代码 `efad15660`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/efad156609c9fb2e1ea464f21ed9c7effca61716)
 
-[两轮优化对照](docs/performance.md#generic-results)分别列出了相同配置下的结果。第一轮 [dad7b336e](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/dad7b336e952c5e6c05c9da82c341f4b0d3c79f2) 的 256K 检索耗时 10 分 29 秒，找对了三处数字。当前版测到 64K。
+默认镜像，TP2、目标模型 ACLGraph、MTP K=1、单流。专用和通用路径在 92 个请求上的生成 ID 和返回的 Top-5 对数概率一致。两条路径的 66 道去重整数题全部答对。16K、64K 长文中的三个编号都找对了，回答比指定格式多两个空格。
 
-[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) 在默认镜像上使用专用 TP2，输入 16,128、输出 128 tokens，三次中位数为首包 11.924 秒、折算 Prefill 1,352.56 tokens/s、Decode 33.974 tokens/s。相对当时的基线版本，吞吐分别下降 0.25% 和 0.18%。两档负载共 1,920 个输出 Token ID 逐一相同。[查看受测版本、完整对照和精度记录](docs/performance.md)。
+| 路径 | 自然文本 Decode | 8K 固定续写 Decode | 64K 检索首包 |
+|---|---:|---:|---:|
+| 专用 TP2 | 27.57 tokens/s | 30.10 tokens/s | 50.55 秒 |
+| 通用 TP2 | 24.76 tokens/s | 27.26 tokens/s | 114.44 秒 |
+
+相比上个公开版，8K 固定续写的 MTP 接受率下降，首次请求也更慢。详见[逐项对照、配置和历史结果](docs/performance.md)。本轮最长 64K，[256K 记录](docs/performance.md#generic-256k)来自较早版本。
 
 建议问答使用聊天模板。8K 裸文本续写曾重复答案。主动停服时仍可能出现 `EngineDeadError`，请核对设备是否释放。
 

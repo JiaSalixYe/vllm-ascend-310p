@@ -17,7 +17,7 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 | x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
 | [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
 | [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | Release image tested in an ARM64 VM without NPUs. Inference on ARM hardware remains unverified |
-| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Build and preflight passed on x86-64. The two-chip inference regression predates the latest GDN fix |
+| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Tested K=3 with target and draft graph replay and four concurrent requests on generic TP2, x86-64 |
 
 ### Quick start
 
@@ -38,13 +38,24 @@ From the repository root in a second terminal, run `python3 scripts/smoke.py` an
 
 Repeat preparation after upgrading. The generic path defaults to 9,216 tokens per request, 256 tokens per scheduling step and one sequence. [Configure context, prefill and concurrency](docs/deployment.md#scheduling) with environment variables. Multi-request batches run in eager mode. Optional [P101 kernels](docs/deployment.md#选择运行模式) require dedicated TP2 on the default image and additional CANN sources.
 
+Both paths now [restore PLE lookup indices and prefetch small batches](docs/deployment.md#ple-indices) by default. The pinned W8A8 checkpoint lost precision in 34 of 35 integers. Each worker reconstructs and checks them at startup using the existing model configuration. No extra weights are needed. Outputs and first-request disk reads can change. To disable prefetching while keeping exact indices, use `QWEN4_PLE_LOOKUP=mapped`. Use `QWEN4_PLE_INDICES=checkpoint QWEN4_PLE_LOOKUP=legacy` only to reproduce the previous lookup behavior.
+
+The generic path defaults to MTP K=1. To try two draft tokens, prepend `QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2` to the serve command. [K=2 through 7](docs/deployment.md#解码模式) are experimental. Measure with your own prompts since extra drafts cost compute. You can [test inter-chip communication](docs/deployment.md#单独检查多芯通信) before loading the model.
+
+The generic path also has experimental [expert parallelism](docs/deployment.md#generic-ep) and [prefix caching](docs/deployment.md#generic-prefix). Both are off by default. Leave EP off for accuracy comparisons. Prefix reuse still needs hardware validation. EP defaults to `graph` and cannot run with MTP in this release.
+
 ### Measurements and limitations
 
-On one Atlas 300I Duo with the default image and [generic TP2](docs/deployment.md#generic-tp2-test), [e5d2686b8](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/e5d2686b88549ae41466dab495e03ad9831f670a) took **115.48 s** to return the first token for 64K Chinese retrieval (65,280 input, 21 output). Estimated prefill reached **565.29 tokens/s**, up 6.01% over the first optimization with the same settings. A separate continuation (7,936 input, 256 output) decoded at **29.40 tokens/s**. Four simultaneous short requests matched serial outputs token for token.
+[December 23 TP2 results](docs/performance.md#release-ab) · [Tested code `efad15660`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/efad156609c9fb2e1ea464f21ed9c7effca61716)
 
-[Compare both rounds](docs/performance.md#generic-results) under matched settings. The first revision [dad7b336e](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/dad7b336e952c5e6c05c9da82c341f4b0d3c79f2) retrieved all three codes at 256K in 10 min 29 s. Testing of the current revision went up to 64K.
+On the default image with target ACLGraph, MTP K=1 and one stream, both paths returned identical token IDs and top-5 log probabilities across 92 requests. Both answered all 66 distinct integer questions correctly and retrieved all three codes at 16K and 64K, adding two spaces to the requested format.
 
-[5f5f355a3](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/5f5f355a344a1aff9170f05e544b822b69da0d83) on the default image, dedicated TP2, 16,128 input and 128 output tokens, median of three runs. Time to first token was 11.924 s. Estimated prefill was 1,352.56 tokens/s and decode was 33.974 tokens/s, down 0.25% and 0.18% from the baseline used in that test. All 1,920 output token IDs matched across both workloads. See [tested revisions, full results and accuracy checks](docs/performance.md).
+| Path | Natural text decode | 8K fixed continuation decode | 64K retrieval TTFT |
+|---|---:|---:|---:|
+| Dedicated TP2 | 27.57 tokens/s | 30.10 tokens/s | 50.55 s |
+| Generic TP2 | 24.76 tokens/s | 27.26 tokens/s | 114.44 s |
+
+The 8K continuation showed lower MTP acceptance and a slower first request than the previous public version. See the [full comparison and test settings](docs/performance.md). This run stopped at 64K. The [256K result](docs/performance.md#generic-256k) comes from an earlier revision.
 
 Use the chat template for questions. An 8K raw completion repeated its answer. Shutdown can still log `EngineDeadError`. Check that the devices have been released.
 
