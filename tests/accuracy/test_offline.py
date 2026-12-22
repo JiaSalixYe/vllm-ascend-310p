@@ -11,8 +11,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from . import __main__ as runner
+from . import stream
 from .cases import P40, SHORT, SUITES, build, cases, digest
 from .checks import compare, evaluate, grade, repetition
+from .integer import extract_integer, verdict
 
 
 def encode(text, chat=False):
@@ -20,8 +22,8 @@ def encode(text, chat=False):
     return [1, 2, *ids, 3] if chat else ids
 
 
-def top():
-    return {f"token_id:{i}": -i / 10 for i in range(5)}
+def top(n=5):
+    return {f"token_id:{i}": -i / 10 for i in range(n)}
 
 
 def row(case, token=1):
@@ -46,6 +48,313 @@ class Framework(unittest.TestCase):
                 redirect_stderr(io.StringIO()):
             return runner.main()
 
+    def test_ple_natural_prompt_passes(self):
+        from . import ple
+
+        one = row(SHORT[0])
+        measured = dict(one, ids=[1, 2] * 64, output_sha256=digest([1, 2] * 64),
+                        top=[top()] * 128, budget=128, finish="length", max_repeat_32=1)
+        timing = dict(decode_tps=63.5, ttft_s=1, last_token_s=3, first_packet_tokens=1,
+                      accepted=50, offered=78, prefix_hits=0)
+        with patch.object(runner, "running_requests", return_value=0), \
+                patch.object(runner, "run_case", return_value=one), \
+                patch.object(runner, "encode", side_effect=encode), \
+                patch.object(ple, "measure", return_value=(measured, timing)) as measure:
+            report = ple.run(1)
+            self.assertEqual(measure.call_count, 12)
+            self.assertEqual(report["decode_tps"], 63.5)
+            self.assertEqual(report["passes"][0]["accepted"], 300)
+            self.assertEqual(report["passes"][1]["offered"], 468)
+            measure.return_value = measured, dict(timing, prefix_hits=1)
+            with self.assertRaisesRegex(ValueError, "cache hit"):
+                ple.run(1)
+            changed = dict(measured, top=[dict(top(), **{"token_id:1": -0.25})] * 128)
+            measure.side_effect = [(measured, timing)] * 6 + [(changed, timing)]
+            with self.assertRaisesRegex(ValueError, "changed on repeat"):
+                ple.run(1)
+
+    def test_ple_requires_opt_in(self):
+        from . import ple
+
+        with patch.object(sys, "argv", ["ple", "--k", "1"]), redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as error:
+            ple.main()
+        self.assertEqual(error.exception.code, 2)
+
+    def test_stream_opt_in(self):
+        for args in (["--k", "2"], ["--allow-inference"], ["--allow-inference", "--k", "8"]):
+            with patch.object(sys, "argv", ["stream", *args]), redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit):
+                stream.main()
+
+    def test_stream_report(self):
+        trace = dict(row(stream.stream_case(6, 2)), ids=[1, 2], top=[top(), top()],
+                     prompt_sha256=digest([8] * 6), output_sha256=digest([1, 2]),
+                     max_repeat_32=0, finish="length")
+        times = dict(ttft_s=0.3, last_token_s=0.4, elapsed_s=0.5, input_tps=20, decode_tps=10, prefix_hits=0)
+        cmd = ["stream", "--allow-inference", "--prompt", "6", "--output", "2", "--k", "2", "--repeat", "2"]
+        with TemporaryDirectory() as d, patch.object(runner, "RESULTS", Path(d)), \
+                patch.object(runner, "running_requests", return_value=0), \
+                patch.object(runner, "run_case", return_value={"answer_ok": True}), \
+                patch.object(stream, "build", return_value=([8] * 6, "")), \
+                patch.object(stream, "measure", return_value=(trace, times)) as measure, \
+                patch.object(sys, "argv", cmd), redirect_stdout(io.StringIO()) as output:
+            stream.main()
+            self.assertFalse(list(Path(d).iterdir()))
+            cmd.append("--save")
+            stream.main()
+            file, = Path(d).iterdir()
+            self.assertEqual(json.loads(output.getvalue().splitlines()[-1])["report"], file.name)
+            saved = json.loads(file.read_text())
+            self.assertEqual(saved["runs"], [times, times])
+            self.assertEqual(saved["median"]["elapsed_s"], 0.5)
+            self.assertEqual(saved["median"]["last_token_s"], 0.4)
+            self.assertFalse(compare(saved, {**saved, "k": 3}, 0))
+            change = copy.deepcopy(saved)
+            change["rows"][0]["top"][1]["token_id:0"] = -0.03
+            self.assertIn("1/stream: top logprob delta 0.03 at 2", compare(saved, change, 0.001))
+            for n in (-1, 0, 7, True, 262144):
+                with self.assertRaises(ValueError):
+                    evaluate({**saved, "prompt": n}, 0)
+            measure.side_effect = [(trace, times), (change["rows"][0], times)]
+            with self.assertRaisesRegex(ValueError, "top logprob"):
+                stream.main()
+            self.assertEqual(list(Path(d).iterdir()), [file])
+
+    def timing_pair(self):
+        trace = dict(row(stream.stream_case(8, 4)), ids=[1, 2, 3, 4], top=[top()] * 4,
+                     prompt_sha256=digest([8] * 8), output_sha256=digest([1, 2, 3, 4]),
+                     max_repeat_32=0, finish="length")
+        old = dict(ttft_s=2, last_token_s=5, elapsed_s=6, input_tps=4, decode_tps=1,
+                   first_packet_tokens=1, prefix_hits=0, prefix_queries=0,
+                   drafts=0, offered=0, accepted=0, by_position=[])
+        new = dict(old, ttft_s=1, last_token_s=2, elapsed_s=3, input_tps=8, decode_tps=2,
+                   first_packet_tokens=2, drafts=2, offered=4, accepted=2, by_position=[1, 1])
+        a = dict(schema=2, suite="stream", profile="stream", rows=[trace], k=0,
+                 prompt=8, output=4, runs=[old.copy() for _ in range(3)])
+        b = dict(a, k=2, rows=[copy.deepcopy(trace)], runs=[new.copy() for _ in range(3)])
+        return a, b
+
+    def test_offline_timing_comparison(self):
+        a, b = self.timing_pair()
+        b["median"] = {"decode_tps": 1234}  # Recalculate from the recorded packets.
+        b["runs"][1]["elapsed_s"] = 20
+        with TemporaryDirectory() as d:
+            base, trial = Path(d) / "base", Path(d) / "trial"
+            base.write_text(json.dumps(a))
+            for changed in (False, True):
+                if changed:
+                    b["rows"][0]["top"][0]["token_id:3"] -= 0.03
+                trial.write_text(json.dumps(b))
+                cmd = ["accuracy", "compare", str(base), str(trial), "--timings"]
+                with patch.object(sys, "argv", cmd), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()):
+                    self.assertEqual(runner.main(), int(changed))
+                if changed:
+                    self.assertNotIn("decode_tps", out.getvalue())
+                else:
+                    self.assertIn("K=0 -> K=2", out.getvalue())
+                    self.assertRegex(out.getvalue(), r"decode_tps +1.0000 +2.0000 +\+1.0000 +\+100.00%")
+                    self.assertRegex(out.getvalue(), r"elapsed_s +6.0000 +3.0000 +-3.0000 +\+50.00%")
+                    self.assertIn("MTP 6/12 (50.00%)", out.getvalue())
+
+    def test_timing_weights_positions_by_draft_rounds(self):
+        a, b = self.timing_pair()
+        b["runs"][0].update(drafts=1, offered=2, accepted=1, by_position=[1, 0])
+        b["runs"][2]["accepted_per_round"] = [0.0, 0.0]  # Ignore derived summaries.
+        text = stream.compare_timings(a, b)
+        self.assertIn("candidate accepted by position over 5 draft rounds: 60.00%, 40.00%", text)
+        self.assertNotIn("baseline accepted by position", text)
+
+    def test_offline_timing_cache_groups(self):
+        a, b = self.timing_pair()
+        for report in (a, b):
+            for i, run in enumerate(report["runs"]):
+                run.update(prefix_hits=4 if i else 0, prefix_queries=8)
+        text = stream.compare_timings(a, b)
+        self.assertIn("cold (1 per side", text)
+        self.assertIn("warm (2 per side", text)
+        for i in (1, 2):
+            b["runs"][i]["prefix_hits"] = 0
+            with self.assertRaises(ValueError):
+                stream.compare_timings(a, b)
+
+    def test_offline_timing_report_validation(self):
+        a, b = self.timing_pair()
+        for key, value in (("last_token_s", 0), ("elapsed_s", 1), ("ttft_s", float("nan")),
+                           ("first_packet_tokens", 3), ("input_tps", 1), ("decode_tps", -1),
+                           ("accepted", -1), ("by_position", [1]), ("prefix_hits", 9)):
+            with self.subTest(key=key), patch.dict(b["runs"][0], {key: value}), self.assertRaises(ValueError):
+                stream.compare_timings(a, b)
+        for invalid in (dict(b, runs=b["runs"][:1]), report(), dict(b, k=True)):
+            with self.assertRaises(ValueError):
+                stream.compare_timings(a, invalid)
+        del b["runs"][0]["elapsed_s"]
+        with self.assertRaisesRegex(ValueError, "without --timings"):
+            stream.compare_timings(a, b)
+        self.assertEqual(compare(a, b, 0), [])
+
+    def test_stream_cache(self):
+        trace = dict(row(stream.stream_case(6, 2)), ids=[1, 2], top=[top(), top()],
+                     prompt_sha256=digest([8] * 6), output_sha256=digest([1, 2]),
+                     max_repeat_32=0, finish="length")
+        cold = dict(ttft_s=1, last_token_s=1.5, elapsed_s=2, input_tps=6, decode_tps=10,
+                    prefix_hits=0, prefix_queries=6)
+        hot = dict(cold, ttft_s=0.25, last_token_s=0.75, elapsed_s=1, input_tps=24, prefix_hits=4)
+        cmd = ["stream", "--allow-inference", "--prompt", "6", "--output", "2", "--k", "0", "--prefix-cache"]
+        with TemporaryDirectory() as d, patch.object(runner, "RESULTS", Path(d)), \
+                patch.object(runner, "running_requests", return_value=0), \
+                patch.object(runner, "run_case", return_value={"answer_ok": True}), \
+                patch.object(stream, "build", return_value=([8] * 6, "")), \
+                patch.object(stream, "measure") as measure, patch.object(sys, "argv", cmd), \
+                redirect_stdout(io.StringIO()) as output:
+            for first, second in ((hot, hot), (cold, cold), (cold, dict(hot, prefix_hits=6)),
+                                  (dict(cold, prefix_queries=0), hot)):
+                measure.side_effect = [(trace, first), (trace, second)]
+                with self.assertRaisesRegex(ValueError, "cold request"):
+                    stream.main()
+            cmd.append("--save")
+            measure.reset_mock()
+            measure.side_effect = [(trace, cold), (trace, hot), (trace, dict(hot, ttft_s=0.5, elapsed_s=4))]
+            stream.main()
+            salts = {args.kwargs["cache_salt"] for args in measure.call_args_list}
+            salt, = salts
+            self.assertTrue(salt)
+            file, = Path(d).iterdir()
+            self.assertNotIn(salt, file.read_text() + output.getvalue())
+            saved = json.loads(file.read_text())
+            self.assertEqual(saved["ttft_reduction_pct"], 62.5)
+            self.assertEqual(saved["last_token_reduction_pct"], 50)
+            self.assertEqual(saved["warm_median_elapsed_s"], 2.5)
+            self.assertEqual(saved["elapsed_reduction_pct"], -25)
+            cmd.remove("--prefix-cache")
+            measure.side_effect = [(trace, cold), (trace, hot)]
+            with self.assertRaisesRegex(ValueError, "Unexpected prefix"):
+                stream.main()
+
+    def test_prefix_branches(self):
+        def snapshots(hits):
+            current = dict(generation_tokens=0, prefix_cache_hits=0, prefix_cache_queries=0)
+            for n in hits:
+                yield current.copy()
+                current["generation_tokens"] += 1
+                current["prefix_cache_hits"] += n
+                current["prefix_cache_queries"] += 7936
+                yield current.copy()
+
+        def reply(_, payload):
+            if payload["max_tokens"] == 1:
+                primes.append((payload["cache_salt"], payload["prompt"]))
+                return dict(choices=[dict(token_ids=[1], finish_reason="length")],
+                            usage=dict(prompt_tokens=len(payload["prompt"]), completion_tokens=1))
+            codes = ["358924", "358924", "671239", "671239", "671239", "358924"]
+            salts.append(payload["cache_salt"])
+            token = int(codes[len(salts) - 1] == codes[0])
+            choice = dict(text=codes[len(salts) - 1], token_ids=[token],
+                          logprobs={"top_logprobs": [top(10)]}, finish_reason="stop")
+            return dict(choices=[choice], usage=dict(prompt_tokens=7936, completion_tokens=1))
+
+        expected = [0, 6912, 3456, 0, 6912, 3456]
+        with patch.object(runner, "encode", side_effect=encode), patch.object(runner, "post", side_effect=reply), \
+                patch("urllib.request.build_opener", return_value=object()):
+            salts, primes = [], []
+            with patch.object(stream, "snapshot", side_effect=snapshots(expected)):
+                summary = stream.check_branches(7936, 32, 0)
+            self.assertEqual(summary["prefix_hits"], expected)
+            self.assertGreater(summary["common_tokens"], 3968)
+            a, b = salts[0], salts[3]
+            self.assertNotEqual(a, b)
+            self.assertEqual(salts, [a, a, a, b, b, b])
+            self.assertEqual([x for x, _ in primes], [a, b])
+            self.assertEqual(primes[0][1], primes[1][1])
+            self.assertEqual(len(primes[0][1]), summary["common_tokens"])
+            self.assertFalse(any(value in str(summary) for value in salts))
+            for pos, invalid in ((0, 1152), (1, 3456), (2, 0), (2, 4608), (3, 1152), (4, 3456), (5, 7936)):
+                salts = []
+                hits = expected.copy()
+                hits[pos] = invalid
+                with patch.object(stream, "snapshot", side_effect=snapshots(hits)), self.assertRaisesRegex(
+                    ValueError, "reused"
+                ):
+                    stream.check_branches(7936, 32, 0)
+
+    def test_stream_counter_delta(self):
+        prefix = 'vllm:spec_decode_num_'
+        lines = ['vllm:num_requests_running{engine="0"} 0',
+                 'vllm:num_requests_waiting{engine="0"} 0',
+                 'vllm:generation_tokens_total{engine="0"} 100.0',
+                 'vllm:prefix_cache_hits_total{engine="0"} 7.0',
+                 'vllm:prefix_cache_queries_total{engine="0"} 28.0']
+        a = stream.counters(lines)
+        b = {**a, "generation_tokens": 110}
+        self.assertEqual(stream.delta(a, b, 0, 10)["accepted_per_round"], [])
+        for metric in ["drafts", "draft_tokens", "accepted_tokens"]:
+            lines.append(prefix + metric + '_total{engine="0"} 20')
+        for i in (2, 0, 1):
+            lines.append(prefix + 'accepted_tokens_per_pos_total{engine="0",position="' + str(i) + '"} 3')
+        a = stream.counters(lines)
+        b = dict(a, generation_tokens=110, drafts=24, draft_tokens=32, accepted_tokens=26,
+                 pos0=6, pos1=5, pos2=4, prefix_cache_hits=1031, prefix_cache_queries=2077)
+        stats = stream.delta(a, b, 3, 10)
+        self.assertEqual(stats["accepted_per_round"], [0.75, 0.5, 0.25])
+        self.assertEqual(stats["prefix_hits"], 1024)
+        self.assertEqual(stats["prefix_queries"], 2049)
+        for name in ("prefix_cache_hits", "prefix_cache_queries", "generation_tokens",
+                     "accepted_tokens", "drafts", "draft_tokens"):
+            left, right = a.copy(), b.copy()
+            del left[name], right[name]
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                stream.delta(left, right, 3, 10)
+        for bad in (dict(b, pos0=3, pos2=7), dict(b, pos1=6), dict(b, generation_tokens=111),
+                    dict(b, draft_tokens=19), dict(b, draft_tokens=26), dict(b, drafts=20), dict(b, pos3=3),
+                    dict(b, prefix_cache_queries=1051)):
+            with self.assertRaises(ValueError):
+                stream.delta(a, bad, 3, 10)
+        for bad in (lines + [lines[1]], lines[1:], lines + [prefix+'drafts_total{} -1']):
+            with self.assertRaises(ValueError):
+                stream.counters(bad)
+
+    def test_stream_uses_token_packets(self):
+        def packet(ids, reason=None):
+            choice = dict(token_ids=ids, logprobs=dict(top_logprobs=[top() for _ in ids]),
+                          finish_reason=reason)
+            return b"data: " + json.dumps(dict(choices=[choice])).encode()
+        lines = [packet([]), packet([1, 2]), packet([3, 4, 1], "length"),
+                 b'data: {"usage":{"prompt_tokens":4,"completion_tokens":5}}', b"data: [DONE]"]
+        with patch.object(stream.time, "monotonic", side_effect=[4, 5, 7, 10, 11]):
+            r, times = stream.read_stream(lines, [1, 2, 3, 4], 5, 3)
+        self.assertEqual(r["ids"], [1, 2, 3, 4, 1])
+        self.assertEqual(times, dict(ttft_s=2, last_token_s=4, elapsed_s=8, first_packet_tokens=2,
+                                     input_tps=2, decode_tps=1.5))
+        for clock in ([3, 3, 4, 5, 6], [3, 5, 4, 6, 7], [4, 5, 7, 8, 6]):
+            with patch.object(stream.time, "monotonic", side_effect=clock), self.assertRaisesRegex(ValueError, "timing"):
+                stream.read_stream(lines, [1, 2, 3, 4], 5, 3)
+        for broken in (lines[:-1], lines[:3] + lines[-1:], lines[2:], [b'data: {"error":"broken"}']):
+            with self.assertRaises(ValueError):
+                stream.read_stream(broken, [1, 2, 3, 4], 5, 3)
+
+    def test_stream_rejects_mixed_responses_before_accepting_counts(self):
+        def event(*choices):
+            return b"data: " + json.dumps(dict(choices=choices)).encode()
+
+        choice = dict(index=0, prompt_token_ids=[7, 8], token_ids=[1],
+                      logprobs=dict(top_logprobs=[top()]), finish_reason="length")
+        tail = [b'data: {"usage":{"prompt_tokens":2,"completion_tokens":1}}', b"data: [DONE]"]
+        stream.read_stream([event(choice), *tail], [7, 8], 1, 0)
+        for packets in ([event(dict(choice, index=1))], [event(dict(choice, prompt_token_ids=[8, 7]))],
+                        [event({}, choice)], [event(choice), event({})],
+                        [event(dict(choice, logprobs=dict(top_logprobs=[])))]):
+            with self.assertRaises(ValueError):
+                stream.read_stream([*packets, *tail], [7, 8], 1, 0)
+
+    def test_prefix_warmup_requires_one_token_and_the_sent_input(self):
+        choice = dict(token_ids=[5], prompt_token_ids=[2, 3], finish_reason="length")
+        for bad in (dict(choice, token_ids=[5, 6]), dict(choice, prompt_token_ids=[2, 4]),
+                    dict(choice, finish_reason=None)):
+            response = dict(choices=[bad], usage=dict(prompt_tokens=2, completion_tokens=1))
+            with patch.object(runner, "post", return_value=response), self.assertRaises(ValueError):
+                stream._prime_prefix([2, 3], "example")
+
     def test_opt_in(self):
         for suite in SUITES:
             self.assertEqual(self.cli("plan", suite), 0)
@@ -64,6 +373,158 @@ class Framework(unittest.TestCase):
                     self.assertEqual(len(ids), case.tokens)
                 self.assertLessEqual(len(ids) + case.output, 262144)
         self.assertEqual(len(cases("retrieval")), 21)
+
+    def test_objective(self):
+        plan = cases("objective")
+        self.assertEqual(len(plan), 72)
+        self.assertEqual(len(set(plan)), 66)
+        self.assertTrue(all(case.uses_chat and case.expected.isdecimal() for case in plan))
+        self.assertEqual(plan[5::6][:6], plan[5::6][6:])
+        self.assertEqual([case.expected for case in plan[:6]], ["20", "20", "134811", "11", "17", "10"])
+        data = report("objective")
+        for item in data["rows"]:
+            item["value_ok"] = True
+        self.assertEqual(evaluate(data, 0), [])
+        data["rows"][-1]["top"][0]["token_id:0"] = -1
+        self.assertIn("repeat python-list-5", evaluate(data, 0)[0])
+        data["rows"][0].update(answer_ok=False, format_ok=False)
+        self.assertIn("correct number, unexpected format", evaluate(data, 0)[0])
+        data["rows"][1]["value_ok"] = False
+        with self.assertRaises(ValueError):
+            evaluate(data, 0)
+
+    def test_objective_pairs_report_gains_and_losses_even_on_failure(self):
+        a = report("objective")
+        for entry in a["rows"]:
+            entry["value_ok"] = True
+        b = copy.deepcopy(a)
+        for rep, i in ((a, 0), (a, 5), (a, 41), (b, 3)):
+            rep["rows"][i].update(answer_ok=False, format_ok=False, value_ok=i == 0)
+        with TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("a", "b")]
+            for path, data in zip(paths, [a, b], strict=True):
+                path.write_text(json.dumps(data))
+            cmd = ["accuracy", "compare", *map(str, paths), "--atol", "0"]
+            with patch.object(sys, "argv", cmd), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(runner.main(), 1)
+        self.assertIn("Paired objective questions 66, repeat checks 6", out.getvalue())
+        self.assertIn("Exact answer 64/66 -> 65/66, gained 2, lost 1", out.getvalue())
+        self.assertIn("Correct integer 65/66 -> 65/66, gained 1, lost 1", out.getvalue())
+
+    def test_objective_sign_and_format(self):
+        case = cases("objective")[0]
+        for text, strict, numeric in (("20", True, True), ("答案是 20", False, True),
+                                      ("-20", False, False), ("20 或 30", False, False)):
+            item = dict(text=text, token_ids=[1], finish_reason="stop", logprobs={"top_logprobs": [top()]})
+            reply = dict(choices=[item], usage=dict(prompt_tokens=2, completion_tokens=1))
+            with patch.object(runner, "encode", return_value=[7, 8]), patch.object(runner, "post", return_value=reply):
+                result = runner.run_case(case)
+            self.assertEqual((result["answer_ok"], result["value_ok"]), (strict, numeric))
+
+    def test_integer_equations_and_conflicts(self):
+        for text, number in (("20 - 9 = **11**", "11"), ("最长为99秒，最短为18秒，99 − 18 = **81**", "81"),
+                             ("88 + 21 - 11 = 98\n\n98", "98"), ("53+27-6=74", "74"), ("2−5=−3", "-3")):
+            self.assertEqual(extract_integer(text, "stop"), (number, "equation"))
+        for text in ("答案是 20", "**20**", "Answer: 20."):
+            self.assertTrue(verdict(text, "20", "stop")["final_ok"])
+        for text in ("2 + 3 = 20", "2 + 3 = 5\n20", "20 或 30", "不是20", "**20", "20.5",
+                     "2e1", "20%", "5*4=20", "1/0=20", "最长为30秒，最短为9秒，29-9=20",
+                     "20\n不对", "答案是 -20", "__import__('os')=20", "2+3=**5** 或 20"):
+            self.assertFalse(verdict(text, "20", "stop")["final_ok"], text)
+        self.assertEqual(extract_integer("20", "length"), (None, "truncated"))
+
+    def test_objective_extra_and_verdict_validation(self):
+        holdout = cases("objective-extra")
+        self.assertEqual(len(holdout), 192)
+        self.assertEqual(len({c.question for c in holdout + cases("objective")}), 258)
+        self.assertEqual(holdout, cases("objective-extra"))
+        for suite in ("objective", "objective-extra"):
+            data = report(suite)
+            data["schema"] = 3
+            for item, case in zip(data["rows"], cases(suite), strict=True):
+                item.update(value_ok=True, **verdict(case.expected, case.expected, "stop"))
+            self.assertEqual(evaluate(data, 0), [])
+            item = data["rows"][0]
+            answer = cases(suite)[0].expected
+            item.update(answer_ok=False, format_ok=False, value_ok=False,
+                        **verdict(f"{answer} + 0 = {answer}", answer, "stop"))
+            self.assertIn("correct final integer, unexpected format", evaluate(data, 0)[0])
+            item["final_ok"] = False
+            with self.assertRaises(ValueError):
+                evaluate(data, 0)
+
+    def test_integer_reasoning_does_not_score_working(self):
+        case = cases("objective", "low")[0]
+        self.assertEqual(case.output, 512)
+        self.assertEqual(cases("objective")[0].output, 40)
+        with self.assertRaises(ValueError):
+            cases("basic", "low")
+        with self.assertRaisesRegex(ValueError, "effort mismatch"):
+            compare(report("objective"), dict(report("objective"), reasoning_effort="low"), 0)
+
+        def run(text, stop="stop"):
+            item = dict(text=text, token_ids=[1], finish_reason=stop, logprobs={"top_logprobs": [top()]})
+            reply = dict(choices=[item], usage=dict(prompt_tokens=2, completion_tokens=1))
+            with patch.object(runner, "post", side_effect=[{"tokens": [7, 8]}, reply]) as post:
+                result = runner.run_case(case, effort="low")
+            self.assertEqual(post.call_args_list[0].args[1]["chat_template_kwargs"], {"reasoning_effort": "low"})
+            self.assertFalse(post.call_args_list[1].args[1]["skip_special_tokens"])
+            return result
+
+        self.assertTrue(run("17 or 99</think>\n20<|im_end|>")["answer_ok"])
+        self.assertFalse(run("20</think>21")["final_ok"])
+        self.assertFalse(run("20", "length")["final_ok"])
+        with self.assertRaises(ValueError):
+            run("20")
+        with self.assertRaises(ValueError):
+            run("</think>12</think>20")
+
+    def test_integer_explanation_and_repeated_answer(self):
+        for text in ("站点的编号是 **123456**。", "123456\n123455 + 1 = 123456"):
+            self.assertTrue(verdict(text, "123456", "stop")["final_ok"])
+        self.assertEqual(extract_integer("−3", "stop"), ("-3", "formatted"))
+        for text in ("17（20 − 3 = 17）", "17 (20-3=17)", "**2+15=17**\n输出：\n17"):
+            self.assertEqual(extract_integer(text, "stop"), ("17", "equation"))
+        for text in ("17（20-3=18）", "17(20-2=18)", "17(20-3=17）", "**2+15=17**\n输出：\n18"):
+            self.assertIsNone(extract_integer(text, "stop")[0])
+        for text in ("123457\n123455 + 1 = 123456", "编号不是123456", "12\n12", "12 或 12",
+                     "错误的编号是123456", "最长为25秒），最短为5秒，25-5=20"):
+            self.assertIsNone(extract_integer(text, "stop")[0])
+
+    def test_mtp_tail(self):
+        plan = cases("mtp-tail")
+        self.assertEqual([case.tokens for case in plan], list(range(3032, 3023, -1)))
+        self.assertTrue(all(case.tokens + case.output == 3072 for case in plan))
+        self.assertEqual(len({case.name for case in plan}), 9)
+        a = report("mtp-tail")
+        self.assertEqual(len(evaluate(a, 0.001)), 9)
+        for r in a["rows"]:
+            r.update(ids=list(range(r["budget"])), top=[top(49)] * r["budget"], finish="length")
+            r["output_sha256"] = digest(r["ids"])
+        self.assertEqual(evaluate(a, 0.001), [])
+        b = copy.deepcopy(a)
+        b["rows"][-1]["ids"][-1] += 1
+        b["rows"][-1]["output_sha256"] = digest(b["rows"][-1]["ids"])
+        self.assertIn("first token divergence at 48", str(compare(a, b, 0.001)))
+
+    def test_mtp_overlap(self):
+        data = report("mtp-overlap")
+        data["peak_running"] = 4
+        self.assertEqual(len(data["rows"]), 10)
+        for r in data["rows"][1:-1]:
+            self.assertEqual((r["input"], r["budget"]), (3025, 47))
+            r.update(ids=list(range(47)), top=[top(48) for _ in range(47)], finish="length")
+            r["output_sha256"] = digest(r["ids"])
+        self.assertFalse(evaluate(data, 0.001))
+        data["peak_running"] = 2
+        self.assertIn("expected 4 requests running together, observed 2", evaluate(data, 0.001))
+        sample = data["rows"][5]
+        sample["ids"][14] += 1
+        sample["output_sha256"] = digest(sample["ids"])
+        self.assertIn("overlap-0: serial vs concurrent first token divergence at 15", evaluate(data, 0.001))
+        data["rows"][2]["top"][4]["token_id:4"] -= 0.125
+        self.assertIn("overlap-1: serial repeat top logprob delta 0.125 at 5", evaluate(data, 0.001))
 
     def test_chat_budget_and_raw_control(self):
         chat, answer = build(cases("parallel")[-2], encode)
@@ -195,6 +656,94 @@ class Framework(unittest.TestCase):
         a["rows"][2] = row(SHORT[0], 2)
         self.assertEqual(evaluate(a, 0), ["after multi-256k: first token divergence at 1"])
 
+    def test_mixed_retrieval(self):
+        plan = cases("mixed")
+        self.assertEqual(plan[1:5], plan[5:9])
+        for case, length, code in zip(plan[1:5], (4353, 4735, 5137, 6015),
+                                      ("358924", "671239", "843120", "934251"), strict=True):
+            prompt, answer = build(case, encode)
+            self.assertEqual((len(prompt), answer), (length, code))
+            self.assertIn(code, "".join(map(chr, prompt)))
+        data = report("mixed")
+        for item in data["rows"][1:-1]:
+            item.update(value_ok=True, top=[top(10)])
+        data["peak_running"] = 2
+        self.assertFalse(evaluate(data, 0))
+        candidate = data["rows"][7]["top"][0]
+        candidate["token_id:0"] -= 0.25
+        self.assertIn("single-5137: serial vs concurrent top logprob delta 0.25 at 1", evaluate(data, 0.001))
+        self.assertFalse(evaluate(data, 0.25))
+        candidate["token_id:0"] += 0.25
+        candidate["token_id:10"] = candidate.pop("token_id:9")
+        self.assertIn("single-5137: serial vs concurrent top candidates changed at 1", evaluate(data, 0.25))
+        candidate["token_id:9"] = candidate.pop("token_id:10")
+        data["peak_running"] = 1
+        self.assertIn("expected overlapping retrieval requests, observed 1", evaluate(data, 0))
+        data["rows"][8].update(answer_ok=False, format_ok=False, value_ok=True)
+        self.assertIn("9/single-6015: correct number, unexpected format", evaluate(data, 0))
+        data["rows"][8]["value_ok"] = False
+        self.assertIn("single-6015: answer mismatch", evaluate(data, 0))
+        data["rows"][8]["top"] = [top()]
+        with self.assertRaisesRegex(ValueError, "Top10"):
+            evaluate(data, 0)
+
+    def test_explicit_digit_instruction_keeps_strict_scoring(self):
+        old, new = cases("mixed"), cases("mixed-digits")
+        self.assertEqual(new[1:5], new[5:9])
+        for a, b in zip(old[1:5], new[1:5], strict=True):
+            x, expected = build(a, encode)
+            y, answer = build(b, encode)
+            self.assertEqual((len(x), expected), (len(y), answer))
+            self.assertNotEqual(x, y)
+            self.assertEqual(x[:len(x) // 2 + 24], y[:len(x) // 2 + 24])
+            self.assertIn("只输出六位", "".join(map(chr, y)))
+        data = report("mixed-digits")
+        for item in data["rows"][1:-1]:
+            item.update(value_ok=True, top=[top(10)])
+        data["peak_running"] = 2
+        self.assertFalse(evaluate(data, 0))
+        with self.assertRaisesRegex(ValueError, "Suite mismatch"):
+            compare(report("mixed"), data, 0)
+        data["rows"][8].update(answer_ok=False, value_ok=True, format_ok=False)
+        self.assertIn("9/single-6015: correct number, unexpected format", evaluate(data, 0))
+        data["rows"][7]["top"][0]["token_id:0"] -= 0.25
+        self.assertIn("single-5137: serial vs concurrent top logprob delta 0.25 at 1", evaluate(data, 0))
+
+    def test_mixed_keeps_strict_format(self):
+        reply = dict(choices=[dict(text="答案：934251", token_ids=[1], finish_reason="stop",
+                                   logprobs=dict(top_logprobs=[top(10)]))],
+                     usage=dict(prompt_tokens=6015, completion_tokens=1))
+        with patch.object(runner, "encode", encode), patch.object(runner, "post", return_value=reply) as post:
+            result = runner.run_case(cases("mixed")[4])
+        self.assertEqual(post.call_args.args[1]["logprobs"], 10)
+        self.assertTrue(result["value_ok"])
+        self.assertFalse(result["format_ok"])
+        self.assertFalse(result["answer_ok"])
+
+    def test_shutdown_classification(self):
+        from .shutdown import check_shutdown
+        drain = ["API server: shutdown triggered", "EngineCore: request processing complete",
+                 "MPClient: engine manager stopped"]
+        end = ["Application shutdown complete."]
+        trace = ["ERROR [async_llm.py:957] " + line for line in (
+            "AsyncLLM output_handler failed.", "Traceback (most recent call last):",
+            'File "/v1/async_llm.py", line 894, in output_handler',
+            "outputs = await engine_core.get_output_async()", "^^^^",
+            'File "/v1/core_client.py", line 1310, in get_output_async',
+            "raise self._format_exception(outputs) from None",
+            "vllm.v1.engine.exceptions.EngineDeadError: EngineCore encountered an issue.",
+        )]
+        self.assertFalse(check_shutdown(drain + end, 0))
+        self.assertTrue(check_shutdown(drain + trace + end, 0))
+        for lines in [trace + drain + end, drain + trace[:-1] + end, drain + trace,
+                      drain + ["ERROR device"] + end, drain + end + trace, drain + end + drain + end,
+                      end + drain, drain + end + end, drain[1:] + drain + end,
+                      ["EngineCore encountered a fatal error."] + drain + end]:
+            with self.assertRaises(ValueError):
+                check_shutdown(lines, 0)
+        with self.assertRaises(ValueError):
+            check_shutdown(drain + trace + end, 137)
+
     def test_concurrent(self):
         from threading import Event
 
@@ -220,6 +769,11 @@ class Framework(unittest.TestCase):
                 runner, "run_case", side_effect=fake_case):
             runner.run_concurrent(cases("concurrent"), data)
         self.assertFalse(evaluate(data, 0))
+        data["rows"][6]["top"][0]["token_id:0"] -= 0.25
+        self.assertIn("copy-1: serial vs concurrent top logprob delta 0.25 at 1", evaluate(data, 0.001))
+        self.assertFalse(evaluate(data, 0.25))
+        data["rows"][6]["top"][0]["token_id:8"] = data["rows"][6]["top"][0].pop("token_id:0")
+        self.assertIn("copy-1: serial vs concurrent top candidates changed at 1", evaluate(data, 0.25))
         data["peak_running"] = 3
         self.assertIn("expected 4 requests running together, observed 3", evaluate(data, 0))
         data["rows"][6] = row(cases("concurrent")[6], 2)

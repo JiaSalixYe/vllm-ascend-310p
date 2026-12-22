@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deterministic workloads. Context sizes include the generation budget."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -21,7 +21,7 @@ class Case:
 
     @property
     def uses_chat(self):
-        return self.kind in ("chat", "single", "multi", "sum")
+        return self.kind in ("chat", "integer", "single", "multi", "sum")
 
 
 SHORT = (
@@ -31,20 +31,103 @@ SHORT = (
 )
 P40 = json.loads(Path(__file__).with_name("p40.json").read_text())
 LENGTHS = (4, 16, 32, 64, 128, 192, 256)
-SUITES = ("basic", "parallel", "concurrent", "long256", "boundary", "retrieval", "isolation", "p40", "continuation")
+MIXED_SUITES = ("mixed", "mixed-digits")
+CONCURRENT_SUITES = ("concurrent", *MIXED_SUITES, "mtp-overlap")
+INTEGER_SUITES = ("objective", "objective-extra")
+SUITES = ("basic", *INTEGER_SUITES, "parallel", *CONCURRENT_SUITES, "long256", "boundary", "mtp-tail",
+          "retrieval", "isolation", "p40", "continuation")
 
 
 def long_case(k, kind="multi"):
     return Case(f"{kind}-{k}k", kind, k * 1024 - 256, 256)
 
 
-def cases(suite):
+def stream_case(prompt, output):
+    if (type(prompt) is not int or type(output) is not int
+            or min(prompt, output) <= 0 or prompt + output > 262144):
+        raise ValueError("Use positive counts and at most 262144 total tokens")
+    return Case("stream", "station", prompt, output)
+
+
+def _objective():
+    """Small labelled A/B set, including six delayed repeats of the indexing task."""
+    stations = ("青松", "白鹭", "红梅")
+    values = [10, 21, 37, 49, 58, 70]
+    for j in range(12):
+        a, b = 11 + 7 * j, 9 + 3 * (j % 7)
+        codes = [134811 + 5513 * j, 361528 + 3721 * j, 810672 + 1713 * j]
+        table = "、".join(f"{station} {code}" for station, code in zip(stations, codes, strict=True))
+        numbers = [a + 2, b - 1, a + 6, a + 4, a + 8]
+        index = j % len(values)
+        questions = (
+            ("sum", f"只输出一个十进制整数。客车里有 {a} 名乘客。第一次停车有 {b} 人上车，"
+                    f"然后有 {j} 人下车。现在车上有多少名乘客？", a + b - j),
+            ("python", "执行下列 Python 代码会打印哪个整数？只输出整数。\n"
+                       f"print(sum(range({j}, {j + 10}, 2)))", sum(range(j, j + 10, 2))),
+            ("table", f"各站数据如下。{table}。{stations[j % 3]}的编号是多少？只输出该站编号的六位数字。", codes[j % 3]),
+            ("logic", f"测量持续时间均以秒计。实验甲为 {a} 秒，实验乙为 {b} 秒，实验丙为 {a + b} 秒。"
+                      "最长的一项比最短的一项多多少秒？只回答一个整数。", a + b - min(a, b)),
+            ("order", "Please reply only with the second largest integer among "
+                      + ", ".join(map(str, numbers[:-1])) + f", and {numbers[-1]}.", sorted(numbers)[-2]),
+            ("python-list", f"只输出 Python 表达式的结果，不需要代码或解释。\n{values}[{index}]", values[index]),
+        )
+        for category, question, expected in questions:
+            number = index if category == "python-list" else j
+            yield Case(f"{category}-{number}", "integer", output=40, question=question, expected=str(expected))
+
+
+def _extra():
+    """Separate holdout. Vary operand order, range steps, list indices and rank positions."""
+    import random
+
+    rng = random.Random(31042)
+    for j in range(32):
+        a, b, c = rng.sample(range(12, 90), 3)
+        c = min(c, a + b - 1)
+        start, step, terms = rng.randrange(1, 41), rng.choice([2, 3, 4, 5]), rng.randrange(3, 9)
+        stop = start + step * terms
+        values = rng.sample(range(10, 100), 6)
+        pos = rng.randrange(len(values))
+        codes = rng.sample(range(100000, 1000000), 3)
+        station = rng.randrange(3)
+        times = rng.sample(range(11, 150), 3)
+        for kind, question, expected in (
+            ("sum", f"仓库原有{a}箱，入库{b}箱，再发出{c}箱，还剩几箱？只输出一个整数。", a + b - c),
+            ("python", f"执行以下 Python 代码，只输出打印的整数。\nprint(sum(range({start}, {stop}, {step})))",
+             sum(range(start, stop, step))),
+            ("table", f"甲站 {codes[0]}，乙站 {codes[1]}，丙站 {codes[2]}。只输出{'甲乙丙'[station]}站的六位编号。",
+             codes[station]),
+            ("logic", f"三人用时分别是{times[0]}秒、{times[1]}秒、{times[2]}秒，最长与最短相差几秒？只输出整数。",
+             max(times) - min(times)),
+            ("order", f"Return only the second largest integer in {values}.", sorted(values)[-2]),
+            ("python-list", f"只输出下列 Python 表达式的整数结果。\n{values}[{pos}]", values[pos]),
+        ):
+            yield Case(f"extra-{kind}-{j}", "integer", output=40, question=question, expected=str(expected))
+
+
+def cases(suite, effort="off"):
+    if effort != "off":
+        if suite not in INTEGER_SUITES or effort != "low":
+            raise ValueError("Low reasoning is available only for integer suites")
+        return [replace(case, output=512) for case in cases(suite)]
     if suite == "basic":
         return list(SHORT)
+    if suite == "objective":
+        return list(_objective())
+    if suite == "objective-extra":
+        return list(_extra())
     if suite == "concurrent":
         prompts = [Case(f"copy-{i}", "chat", output=48, expected=code,
                         question="请原样输出这组数字，只输出数字，不要添加其他文字：" + code)
                    for i, code in enumerate(("631846251790", "816547901326", "319402876155", "710938462589"))]
+        return [SHORT[0], *prompts, *prompts, SHORT[0]]
+    if suite in MIXED_SUITES:
+        # Unequal lengths make the scheduler mix prefill and speculative decode.
+        instruction = ("\n青松的校验码是多少？只输出六位阿拉伯数字，不要前缀、标点或解释。"
+                       if suite == "mixed-digits" else "")
+        prompts = [Case(f"single-{length}", "single", length, 48, question=instruction, expected=code)
+                   for length, code in zip((4353, 4735, 5137, 6015),
+                                           ("358924", "671239", "843120", "934251"), strict=True)]
         return [SHORT[0], *prompts, *prompts, SHORT[0]]
     if suite == "long256":
         return [SHORT[0], long_case(8), SHORT[0], long_case(256), SHORT[0]]
@@ -55,6 +138,15 @@ def cases(suite):
         return [*SHORT, *edges, long_case(8), SHORT[0]]
     if suite == "continuation":
         return [long_case(8, "raw")]
+    if suite == "mtp-tail":
+        # Leave a different remainder for the last verification step. Run
+        # the same inputs once with room to spare and once at a 3072 limit.
+        return [Case(f"tail-{n}", "station", 3072 - n, n) for n in range(40, 49)]
+    if suite == "mtp-overlap":
+        # Identical requests expose discrepancies when an active decode
+        # shares a forward with the next request's prefill.
+        prompts = [Case(f"overlap-{i}", "station", 3025, 47) for i in range(4)]
+        return [SHORT[0], *prompts, *prompts, SHORT[0]]
     if suite == "boundary":
         return [Case(f"boundary-{n}", "station", n, 32) for n in
                 (2047, 2048, 2049, 4095, 4096, 4097, 49152, 81919, 81920, 81921)]
@@ -82,7 +174,7 @@ def chat_frame(encode):
 
 def build(case, encode):
     """encode(text, chat) returns IDs from the service under test."""
-    if case.kind == "chat":
+    if case.kind in ("chat", "integer"):
         return encode(case.question, True), case.expected
     station = case.kind == "station"
     count, width = (3000, 4) if station else (1400, 5)
@@ -113,7 +205,10 @@ def build(case, encode):
         codes = (625814, 381729, 946213)
         if case.kind == "single":
             offsets = (n // 2,)
-            tail, answer = "\n只回答青松的六位校验码。\n答案：", str(codes[0])
+            if case.expected:
+                codes = (case.expected,)
+            tail = case.question or "\n只回答青松的六位校验码。\n答案："
+            answer = str(codes[0])
         elif case.kind == "sum":
             tail = "\n青松和红梅的校验码相加是多少？只回答数字。\n答案："
             answer = str(codes[0] + codes[2])
