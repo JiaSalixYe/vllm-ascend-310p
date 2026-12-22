@@ -175,10 +175,10 @@ if [[ $profile_name == release ]]; then
   verify_release_native "$out"
   digest=$(sha256sum < "$out/ascend/__init__.py")
   entry_sha=("${digest%% *}")
-  probe=(--tmpfs /tmp:rw,size=128m --cpus=2 --memory=2g --memory-swap=2g
+  probe=(--tmpfs /tmp:rw,size=128m --cpus="$(docker_cpu_limit 2)" --memory=2g --memory-swap=2g
          -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e OMP_NUM_THREADS=1)
 fi
-params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus=8 --memory="${memory}g" --memory-swap="${memory}g"
+params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_limit 8)" --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
         -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 -e OMP_NUM_THREADS=1 -e HOME=/tmp
         -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1

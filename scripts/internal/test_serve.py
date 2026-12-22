@@ -31,14 +31,20 @@ esac
 if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
 ''')
         docker.chmod(0o755)
+        nproc = work / "nproc"
+        nproc.write_text('#!/bin/sh\necho "$TEST_CPUS"\n')
+        nproc.chmod(0o755)
         log = work / "docker.log"
 
         def run(*args, status=0, error=None, prefill=None, tp=None, devices=None, memory=None,
-                route=None, mode=None, **settings):
+                route=None, mode=None, cpus=16, **settings):
             log.write_text("")
-            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+            env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], TEST_CPUS=str(cpus))
             for key in ("QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
-                        "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE"):
+                        "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
+                        "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
+                        "QWEN4_GDN_ALIGN", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
+                        "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP"):
                 env.pop(key, None)
             for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
                 env.pop("QWEN4_" + key, None)
@@ -69,6 +75,11 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         for invalid in [(), ("--check",), (model, "--chek"), (model, ""), (model, "--check", "extra")]:
             run(*invalid, status=2)
         assert "--runtime=ascend" not in run(model, "--check")
+        assert "--cpus=8 " in run(model)
+        assert "--cpus=2 " in run(model, tp="8", cpus=2).splitlines()[-1]
+        small = run(model, cpus=1)
+        assert small.count("--cpus=1 ") == 1 + int(release)
+        assert "--cpus=2 " not in small and "--cpus=8 " not in small
         run(model, prefill="unknown", status=2)
         for bad in ("", "0", "1", "3", "6", "08", "12", "32", "-2", "2+2"):
             run(model, tp=bad, status=2)

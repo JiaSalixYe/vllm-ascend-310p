@@ -26,7 +26,7 @@ out=$(mktemp -d "$PWD/build/qwen4.XXXXXXXX")
 compile_native() {
   docker run --rm --pull=never --network none --runtime runc --read-only --cap-drop ALL \
   --security-opt no-new-privileges --tmpfs /tmp:rw,exec,size=2g --tmpfs /out:rw,size=64m \
-  --cpus=2 --memory=4g --memory-swap=4g -e HOME=/tmp -e OMP_NUM_THREADS=1 \
+  --cpus="$(docker_cpu_limit 2)" --memory=4g --memory-swap=4g -e HOME=/tmp -e OMP_NUM_THREADS=1 \
   -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1 -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 \
   -e VLLM_PACKAGE="$vllm_pkg" -e ASCEND_PACKAGE="$ascend_pkg" -e ASCEND_BUILD="$ascend_build" \
   -e GDN_VENDOR="$vendor" -e BUILD_ARCH="$arch" -e BUILD_IMAGE="$child" \

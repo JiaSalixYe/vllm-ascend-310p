@@ -12,7 +12,7 @@ else
 fi
 check_pinned_image
 docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --tmpfs /tmp:rw,size=512m --memory=2g --memory-swap=2g --cpus=2 \
+  --security-opt no-new-privileges --tmpfs /tmp:rw,size=512m --memory=2g --memory-swap=2g --cpus="$(docker_cpu_limit 2)" \
   --pids-limit=256 -e OMP_NUM_THREADS=1 -e OPENBLAS_NUM_THREADS=1 \
   -v "$PWD/vllm_ascend:/src/vllm_ascend:ro" -v "$PWD/scripts:/src/scripts:ro" \
   --entrypoint python3 "$image" -B "${entry[@]}"

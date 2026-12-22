@@ -55,6 +55,23 @@ esac
         self.assertEqual(result.returncode, status, result.stderr)
         return result.stdout.strip()
 
+    def test_docker_cpu_limits(self):
+        self.stub("nproc", """
+test -z "${OMP_NUM_THREADS-}${OMP_THREAD_LIMIT-}"
+test "$CORES" != missing || exit 127
+echo "$CORES"
+""")
+        env = dict(os.environ, PATH=str(self.work) + os.pathsep + os.environ["PATH"], MACHINE="aarch64",
+                   OMP_NUM_THREADS="1", OMP_THREAD_LIMIT="1", QWEN4_IMAGE="main")
+        cmd = """source scripts/internal/pins.sh
+for cap in 2 8 17; do docker_cpu_limit "$cap"; done
+test "$OMP_NUM_THREADS:$OMP_THREAD_LIMIT" = 1:1
+"""
+        for cores in ("1", "2", "4", "8", "16", "32", "0", "2+3", "missing"):
+            expected = int(cores) if cores.isdigit() and cores != "0" else 1
+            got = subprocess.check_output(["bash", "-eu", "-c", cmd], cwd=ROOT, text=True, env=dict(env, CORES=cores))
+            self.assertEqual(list(map(int, got.split())), [min(expected, cap) for cap in (2, 8, 17)])
+
     def test_offline_mode_only_relaxes_ascend_runtime(self):
         self.stub("docker", """
 case "$1 $2" in

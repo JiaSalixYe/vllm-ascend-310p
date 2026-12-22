@@ -52,6 +52,18 @@ select_built_snapshot() {
   return 1
 }
 
+# Docker rejects quotas larger than the local engine's logical CPU count.
+# nproc also respects affinity. OpenMP thread limits belong to the workload.
+docker_cpu_limit() {
+  local cap=$1 count
+  count=$(
+    unset OMP_NUM_THREADS OMP_THREAD_LIMIT
+    nproc 2>/dev/null
+  ) || count=1
+  [[ $count =~ ^[1-9][0-9]*$ ]] || count=1
+  printf '%s\n' "$((count < cap ? count : cap))"
+}
+
 check_pinned_image() {
   local pair
   for pair in "${snapshots[@]}"; do
