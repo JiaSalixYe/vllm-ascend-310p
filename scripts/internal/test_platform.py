@@ -494,3 +494,166 @@ esac
         other.write_text(obj.stem)
         with self.assertRaisesRegex(ValueError, "found 2"):
             layout.gdn_inputs(self.work, vendor, manifest, op)
+
+
+class PrefillSchedulerTests(unittest.TestCase):
+    def setUp(self):
+        class Base:
+            def __init__(self, align=False, prefix=False):
+                self.need_mamba_block_aligned_split = align
+                self.max_num_scheduled_tokens = 1024
+                self.cache_config = SimpleNamespace(enable_prefix_caching=prefix, block_size=1152)
+                self.hash_block_size = self.block_size = self.cache_config.block_size
+                self.mamba_has_prefill_checkpoint_blocks = False
+                self.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
+                self.decisions = []
+
+            def schedule(self, *offers):
+                return [self._mamba_block_aligned_split(*args) for args in offers]
+
+            def _mamba_block_aligned_split(self, *args):
+                if not self.cache_config.enable_prefix_caching:
+                    raise AssertionError("Unexpected cache alignment")
+                self.last_offer = args
+                return self.decisions.pop(0)
+
+        spec = importlib.util.spec_from_file_location(
+            "gdn_scheduler", ROOT / "vllm_ascend/_310p/models/qwen4_exp/scheduler.py")
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"vllm.v1.core.sched.scheduler": SimpleNamespace(Scheduler=Base)}):
+            spec.loader.exec_module(module)
+        self.scheduler = module.AlignedPrefillScheduler
+        self.unpadded = module.UnpaddedPrefillScheduler
+        self.tail_cls = module.TailAlignedPrefillScheduler
+        self.tail = module.TailAlignedPrefillScheduler()
+        self.tail.scheduler_config = SimpleNamespace(long_prefill_token_threshold=0)
+
+    def test_prefill_splits(self):
+        scheduler = self.scheduler()
+        self.assertTrue(scheduler.need_mamba_block_aligned_split)
+        split = scheduler._mamba_block_aligned_split
+        request = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=6015)
+        for budget, expected in [(1, 1), (63, 63), (64, 64), (93, 64), (99, 64),
+                                 (1021, 960), (1022, 960), (1024, 1024)]:
+            self.assertEqual(scheduler.schedule((request, budget)), [expected])
+        self.assertEqual(split(request, 99, 64, 29), 35 + 64)
+        self.assertEqual(split(request, 98, 64, 29), 35)
+        request.num_computed_tokens = 93
+        self.assertEqual(scheduler.schedule((request, 34)), [34])
+        self.assertEqual(split(request, 93), 35)
+        request.num_computed_tokens = 5120
+        self.assertEqual(split(request, 895), 895)
+        for start in (6014, 6015, 6020):
+            request.num_computed_tokens = start
+            for width in (1, 2, 3):
+                self.assertEqual(split(request, width), width)
+
+    def test_residual_budget_defers_intermediate_prefill_only(self):
+        scheduler = self.scheduler()
+        fresh = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=6015)
+        tail = SimpleNamespace(num_computed_tokens=6000, num_prompt_tokens=6015)
+        decode = SimpleNamespace(num_computed_tokens=6015, num_prompt_tokens=6015)
+        self.assertEqual(scheduler.schedule((fresh, 767), (fresh, 63)), [704, 0])
+        self.assertEqual(scheduler.schedule((decode, 3), (fresh, 1021), (fresh, 61)), [3, 960, 0])
+        self.assertEqual(scheduler.schedule((fresh, 64), (tail, 15), (decode, 3)), [64, 15, 3])
+        self.assertEqual(scheduler.schedule((fresh, 0), (fresh, 63)), [0, 63])
+        scheduler.max_num_scheduled_tokens = 32
+        self.assertEqual(scheduler.schedule((decode, 3), (fresh, 29)), [3, 29])
+
+    def test_tail_avoids_small_moe_batches(self):
+        request = SimpleNamespace(num_computed_tokens=4096, num_prompt_tokens=5137)
+        self.assertEqual(self.scheduler().schedule((request, 1024)), [1024])
+        self.assertEqual(self.tail.schedule((request, 1024)), [896])
+        self.assertEqual(self.tail.schedule((request, 832, 64, 64)), [768])
+        request.num_computed_tokens = 4800
+        self.assertEqual(self.tail.schedule((request, 337)), [337])
+        request.num_computed_tokens = 4992
+        decode = SimpleNamespace(num_computed_tokens=512, num_prompt_tokens=512)
+        self.assertEqual(self.tail.schedule((decode, 3), (request, 144)), [3, 0])
+        self.assertEqual(self.tail.schedule((request, 145)), [145])
+        self.assertEqual(self.tail.schedule((request, 64)), [64])
+        for width in (1, 2, 3):
+            self.assertEqual(self.tail.schedule((decode, width)), [width])
+
+    def test_tail_bounds_and_progress(self):
+        for budget in (192, 193, 255, 256, 1024):
+            self.tail.max_num_scheduled_tokens = budget
+            for length in range(budget + 1, budget * 2 + 193):
+                request = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=length)
+                while request.num_computed_tokens < length:
+                    offer = min(length - request.num_computed_tokens, budget)
+                    count, = self.tail.schedule((request, offer))
+                    self.assertTrue(0 < count <= offer)
+                    request.num_computed_tokens += count
+                    if request.num_computed_tokens < length:
+                        self.assertEqual(request.num_computed_tokens % 64, 0)
+                    else:
+                        if count == 1:
+                            self.assertEqual((length - 1) % (budget // 64 * 64), 0)
+                        else:
+                            self.assertGreaterEqual(count, 129)
+
+    def test_tail_mixed_offers(self):
+        for length, offers, expected in [
+            (5137, [1024] * 6, [1024] * 4 + [896, 145]),
+            (5137, [896, 960, 960, 960, 1024, 1024], [896, 960, 960, 960, 1024, 337]),
+            (4735, [704, 960, 960, 960, 1024, 1024], [704, 960, 960, 960, 960, 191]),
+            (2049, [1024] * 3, [1024, 1024, 1]),
+            (2050, [1024] * 3, [1024, 896, 130]),
+            (4097, [1024] * 5, [1024] * 4 + [1]),
+            (65280, [1024] * 64, [1024] * 63 + [768]),
+        ]:
+            with self.subTest(length=length, first=offers[0]):
+                request = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=length)
+                actual = []
+                for offer in offers:
+                    count, = self.tail.schedule((request, min(offer, length - request.num_computed_tokens)))
+                    request.num_computed_tokens += count
+                    actual.append(count)
+                self.assertEqual(actual, expected)
+                self.assertEqual(request.num_computed_tokens, length)
+
+    def test_one_token_admission_excludes_placeholders(self):
+        for cls in (self.unpadded, self.scheduler, self.tail_cls):
+            sched = cls(align=True, prefix=True)
+            for k in range(1, 8):
+                for original in (1153, 1149):
+                    # Includes a resumed request with four previously sampled tokens.
+                    req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=original, num_tokens=1153)
+                    sched.decisions = [1, k + 1]
+                    self.assertEqual(sched.schedule((req, k + 1, 1152)), [1])
+                    self.assertEqual(sched.last_offer, (req, 1, 1152, 0))
+                    req.num_computed_tokens = 1153
+                    self.assertEqual(sched.schedule((req, k + 1)), [k + 1])
+                    self.assertEqual(sched.last_offer, (req, k + 1, 0, 0))
+                req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=1, num_tokens=1)
+                self.assertEqual(cls().schedule((req, k + 1)), [1])
+
+    def test_cache_checkpoints_take_precedence_over_tail_padding(self):
+        scheduler = self.tail_cls(align=True, prefix=True)
+        req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=2309)
+        # Cached through 1152, materialize the next full state and keep
+        # the five-token remainder for the next invocation.
+        scheduler.max_num_scheduled_tokens = 2048
+        scheduler.decisions = [1152, 0, 643]
+        self.assertEqual(scheduler.schedule((req, 1157, 1152)), [1152])
+        self.assertEqual(scheduler.last_offer, (req, 1157, 1152, 0))
+        self.assertEqual(scheduler.schedule((req, 63), (req, 895, 1152)), [0, 640])
+        self.assertFalse(scheduler.decisions)
+        req.num_computed_tokens = 2309
+        scheduler.decisions = [3]
+        self.assertEqual(scheduler.schedule((req, 3)), [3])
+
+    def test_tail_small_capacity_keeps_alignment(self):
+        request = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=193)
+        for budget, limit in ((191, 0), (1024, 128)):
+            self.tail.max_num_scheduled_tokens = budget
+            self.tail.scheduler_config.long_prefill_token_threshold = limit
+            self.assertEqual(self.tail.schedule((request, 128)), [128])
+        self.tail.max_num_scheduled_tokens = 32
+        self.assertEqual(self.tail.schedule((request, 16), (request, 16)), [16, 16])
+
+    def test_alignment_does_not_override_cache_policy(self):
+        for flag in ("prefix", "align"):
+            with self.assertRaisesRegex(ValueError, "prefix"):
+                self.scheduler(**{flag: True})

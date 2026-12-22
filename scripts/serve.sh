@@ -12,16 +12,27 @@ fi
 # The tuned TP2 kernels require their original cache geometry. An explicit
 # scheduling override selects the paged path unless the caller pins a path.
 path=${QWEN4_PATH-auto}
+mtp_k=${QWEN4_MTP_K-1}
+batch_mode=${QWEN4_BATCH_MODE-native}
+case "$batch_mode" in
+  native|stable) ;;
+  *) echo "QWEN4_BATCH_MODE must be native or stable" >&2; exit 2 ;;
+esac
+# The 310P recurrent kernel has eight verification slots including the target.
+[[ $mtp_k =~ ^[1-7]$ ]] || { echo "QWEN4_MTP_K must be 1 to 7" >&2; exit 2; }
 custom=false
 if [[ -v QWEN4_MAX_MODEL_LEN || -v QWEN4_MAX_NUM_BATCHED_TOKENS ||
       -v QWEN4_MAX_NUM_SEQS || -v QWEN4_NUM_GPU_BLOCKS ]]; then
   custom=true
 fi
 if [[ $path == auto ]]; then
-  if [[ $tp == 2 && $custom == false ]]; then path=tp2; else path=generic; fi
+  if [[ $tp == 2 && $custom == false && $mtp_k == 1 && $batch_mode == native ]]; then
+    path=tp2
+  else
+    path=generic
+  fi
 fi
 seqs=${QWEN4_MAX_NUM_SEQS-1}
-mode=${QWEN4_MODE-graph-mtp}
 ple_indices=${QWEN4_PLE_INDICES-exact}
 [[ $ple_indices == checkpoint || $ple_indices == exact ]] ||
   { echo "QWEN4_PLE_INDICES must be checkpoint or exact" >&2; exit 2; }
@@ -30,8 +41,68 @@ case "$ple_lookup" in
   legacy|mapped|prefetch) ;;
   *) echo "QWEN4_PLE_LOOKUP must be legacy, mapped or prefetch" >&2; exit 2 ;;
 esac
+qsa_metadata=${QWEN4_QSA_METADATA-native}
+[[ $qsa_metadata == native || ( $qsa_metadata == device && $path == generic ) ]] ||
+  { echo "QWEN4_QSA_METADATA must be native or device (device requires the generic path)" >&2; exit 2; }
+mode=${QWEN4_MODE-graph-mtp}
+# Resolve the legacy eager alias before validating any graph-only options.
+if [[ $path == generic && ${QWEN4_PREFILL-} == eager ]]; then
+  mode=${QWEN4_MODE-eager}
+  [[ $mode == eager ]] || { echo "Unset QWEN4_PREFILL before choosing a mode" >&2; exit 2; }
+fi
+mtp_argmax=${QWEN4_MTP_ARGMAX-full}
+case "$mtp_argmax" in
+  full) ;;
+  local)
+    [[ $path == generic && ${QWEN4_PREFILL-} != eager && ( $mode == graph-mtp || $mode == eager-mtp ) ]] ||
+      { echo "Local draft argmax requires generic MTP" >&2; exit 2; } ;;
+  *) echo "QWEN4_MTP_ARGMAX must be full or local" >&2; exit 2 ;;
+esac
+mtp_draft=${QWEN4_MTP_DRAFT-eager}
+prepare_default=host
+if (( mtp_k > 1 )); then prepare_default=npu; fi
+case "$mtp_draft" in
+  eager) ;;
+  graph)
+    [[ $path == generic && $mode == graph-mtp ]] ||
+      { echo "Draft graphs require generic graph-mtp" >&2; exit 2; }
+    if [[ $mtp_k != 1 ]]; then
+      [[ ${QWEN4_MTP_PREPARE-npu} == npu ]] ||
+        { echo "Multi-step draft graphs require QWEN4_MTP_PREPARE=npu" >&2; exit 2; }
+    fi ;;
+  *) echo "QWEN4_MTP_DRAFT must be eager or graph" >&2; exit 2 ;;
+esac
+mtp_prepare=${QWEN4_MTP_PREPARE-$prepare_default}
+case "$mtp_prepare" in
+  host) ;;
+  npu)
+    [[ $path == generic && $mtp_k != 1 && ( $mode == graph-mtp || $mode == eager-mtp ) ]] ||
+      { echo "NPU draft preparation requires generic MTP K>=2" >&2; exit 2; } ;;
+  *) echo "QWEN4_MTP_PREPARE must be host or npu" >&2; exit 2 ;;
+esac
+mtp_router=${QWEN4_MTP_ROUTER-padded}
+case "$mtp_router" in
+  padded) ;;
+  rowwise)
+    [[ $path == generic && $mode == graph-mtp && $mtp_k != 1 ]] ||
+      { echo "The rowwise MTP router requires generic graph-mtp with QWEN4_MTP_K>=2" >&2; exit 2; } ;;
+  *) echo "QWEN4_MTP_ROUTER must be padded or rowwise" >&2; exit 2 ;;
+esac
+align=${QWEN4_GDN_ALIGN-0}
+[[ $align == 0 || ( ( $align == 1 || $align == tail ) && $path == generic ) ]] ||
+  { echo "QWEN4_GDN_ALIGN must be 0, 1 or tail (1 and tail require the generic path)" >&2; exit 2; }
+mtp_qsa=${QWEN4_MTP_QSA-serial}
+case "$mtp_qsa" in
+  serial) ;;
+  batch)
+    [[ $path == generic && $mode == graph-mtp ]] ||
+      { echo "Batched QSA verification requires generic graph-mtp" >&2; exit 2; } ;;
+  *) echo "QWEN4_MTP_QSA must be serial or batch" >&2; exit 2 ;;
+esac
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
+  [[ $mtp_k == 1 ]] || { echo "Use QWEN4_PATH=generic for MTP K>1" >&2; exit 2; }
+  [[ $batch_mode == native ]] || { echo "Stable batches require QWEN4_PATH=generic" >&2; exit 2; }
   [[ $custom == false ]] || { echo "Unset the scheduling overrides or use QWEN4_PATH=generic" >&2; exit 2; }
   [[ $mode == graph-mtp ]] || { echo "Use QWEN4_PATH=generic to change the decode mode" >&2; exit 2; }
   prefill=${QWEN4_PREFILL-p96}
@@ -51,17 +122,17 @@ elif [[ $path == generic ]]; then
   prefill=${QWEN4_PREFILL-generic}
   case "$prefill" in
     generic) ;;
-    eager) mode=${QWEN4_MODE-eager}
-           [[ $mode == eager ]] || { echo "Unset QWEN4_PREFILL before choosing a mode" >&2; exit 2; } ;;
+    eager) ;;
     *) echo "Unset QWEN4_PREFILL for the generic path" >&2; exit 2 ;;
   esac
   memory=${QWEN4_HOST_MEMORY_GIB-18}
   [[ $memory =~ ^[1-9][0-9]*$ ]] || { echo "Invalid QWEN4_HOST_MEMORY_GIB" >&2; exit 2; }
   length=${QWEN4_MAX_MODEL_LEN-9216}
   batch=${QWEN4_MAX_NUM_BATCHED_TOKENS-256}
-  # Let vLLM size the cache from available memory for custom workloads.
+  # The legacy 64-block budget may not fit the extra recurrent pages for
+  # multiple drafts or prefix checkpoints. Let the planner size these too.
   blocks=${QWEN4_NUM_GPU_BLOCKS-auto}
-  if [[ $custom == false ]]; then blocks=64; fi
+  if [[ $custom == false && $mtp_k == 1 ]]; then blocks=64; fi
   # Positions, scheduler counts and page IDs use signed int32 buffers.
   positive_int32() {
     [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (( $1 <= 2147483647 ))
@@ -70,22 +141,41 @@ elif [[ $path == generic ]]; then
     positive_int32 "$value" || { echo "Expected a positive decimal token or sequence count" >&2; exit 2; }
   done
   (( batch >= seqs )) || { echo "QWEN4_MAX_NUM_BATCHED_TOKENS must cover QWEN4_MAX_NUM_SEQS" >&2; exit 2; }
+  if [[ $mtp_draft == graph ]] && (( length <= 2048 )); then
+    echo "Draft graphs need a QSA context larger than 2048 tokens" >&2
+    exit 2
+  fi
   profile=(--max-model-len "$length" --max-num-batched-tokens "$batch")
+  if [[ $align == 1 ]]; then
+    profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.AlignedPrefillScheduler)
+  elif [[ $align == tail ]]; then
+    profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.TailAlignedPrefillScheduler)
+  elif [[ ( $mode == *-mtp && $seqs != 1 ) ]]; then
+    profile+=(--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.UnpaddedPrefillScheduler)
+  fi
   if [[ $blocks != auto ]]; then
     positive_int32 "$blocks" || { echo "Expected QWEN4_NUM_GPU_BLOCKS=auto or a positive integer" >&2; exit 2; }
     profile+=(--num-gpu-blocks-override "$blocks")
   fi
   case "$mode" in
     graph-mtp|eager-mtp)
-      profile+=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
-      width=2 ;;
-    graph|eager) width=1 ;;
+      extra=
+      if [[ $mtp_argmax == local ]]; then extra=',"use_local_argmax_reduction":true'; fi
+      profile+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$mtp_k$extra}")
+      width=$((mtp_k + 1)) ;;
+    graph|eager)
+      [[ ! -v QWEN4_MTP_K ]] || { echo "QWEN4_MTP_K requires an MTP mode" >&2; exit 2; }
+      width=1 ;;
     *) echo "QWEN4_MODE must be graph-mtp, graph, eager-mtp or eager" >&2; exit 2 ;;
   esac
-  (( batch >= width && length >= width )) || { echo "MTP K=1 requires room for two tokens" >&2; exit 2; }
+  (( batch >= width && length >= width )) || { echo "MTP K=$mtp_k requires room for $width tokens" >&2; exit 2; }
   if [[ $mode == graph* ]]; then
     # Capture a single request. Larger live batches run eager with per-request tables.
-    profile+=(--compilation-config "{\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[$width]}")
+    # With no drafts, torch.compile specializes the backbone to the one-row
+    # capture and reuses its fixed view for prefill. Keep ACLGraph independent.
+    compile_mode=
+    if [[ $mode == graph ]]; then compile_mode='"mode":0,'; fi
+    profile+=(--compilation-config "{${compile_mode}\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":[$width]}")
   else
     profile+=(--enforce-eager)
   fi
@@ -186,7 +276,9 @@ if [[ $profile_name == release ]]; then
   probe=(--tmpfs /tmp:rw,size=128m --cpus="$(docker_cpu_limit 2)" --memory=2g --memory-swap=2g
          -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e OMP_NUM_THREADS=1)
 fi
-params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_limit 8)" --memory="${memory}g" --memory-swap="${memory}g"
+layout_args=("${entry_sha[@]}")
+params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_limit 8)"
+        --memory="${memory}g" --memory-swap="${memory}g"
         -e ASCEND_VISIBLE_DEVICES="$devices" -e TE_PARALLEL_COMPILER=1 -e MAX_COMPILE_CORE_NUMBER=1
         -e CANN_KNOWLEDGE_BANK_PROCESS_NUM=1 -e OMP_NUM_THREADS=1 -e HOME=/tmp
         -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1
@@ -200,6 +292,24 @@ if [[ $path == tp2 ]]; then
   params+=(-e P29_BATCH=1)
 else
   params+=(-e QWEN4_QSA="$qsa")
+  if [[ $qsa_metadata == device ]]; then
+    params+=(-e QWEN4_QSA_METADATA=device)
+  fi
+  if [[ $batch_mode == stable ]]; then
+    params+=(-e QWEN4_BATCH_MODE=stable)
+  fi
+  if [[ $mtp_draft == graph ]]; then
+    params+=(-e QWEN4_MTP_DRAFT=graph)
+  fi
+  if [[ $mtp_prepare == npu ]]; then
+    params+=(-e QWEN4_MTP_PREPARE=npu)
+  fi
+  if [[ $mode == graph-mtp && $mtp_k != 1 ]]; then
+    params+=(-e QWEN4_MTP_ROUTER="$mtp_router" -e QWEN4_MTP_K="$mtp_k")
+  fi
+  if [[ $mode == graph-mtp && ( $mtp_k != 1 || $mtp_qsa == batch ) ]]; then
+    params+=(-e QWEN4_MTP_QSA="$mtp_qsa")
+  fi
 fi
 args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
       "${profile[@]}"
@@ -211,7 +321,7 @@ args=(serve /models --port 8000 --tensor-parallel-size "$tp" --dtype float16
 docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges -e HOME=/tmp "${probe[@]}" "${mounts[@]}" \
   -v "$PWD/scripts/internal/layout.py:/layout.py:ro" --entrypoint python3 "$image" \
-  -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name" "${entry_sha[@]}"
+  -BP /layout.py check "$vllm_pkg" "$ascend_pkg" "$profile_name" "${layout_args[@]}"
 if [[ ${2:-} == --check ]]; then
   docker image inspect "$image" --format '{{.Id}}'
   echo "Local files checked. No devices started."

@@ -1,9 +1,21 @@
+# Modified to reproduce ACLGraph reduction widths for optional stable batches.
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
 
 """Eager paged GQA for the QSA range where every visible token is selected."""
 
 import torch
+
+from .execution import MAX_VERIFY_WIDTH, STABLE_BATCH
+
+
+def _attention_softmax(scores, replay_width):
+    """Match the captured reduction width without reading any additional KV rows."""
+    width = scores.shape[-1]
+    if replay_width <= width:
+        return scores.softmax(dim=-1)
+    padded = torch.nn.functional.pad(scores, (0, replay_width - width), value=float("-inf"))
+    return padded.softmax(dim=-1)[..., :width]
 
 
 def dense_paged_qsa(
@@ -34,7 +46,7 @@ def dense_paged_qsa(
     value_cache[pages, offsets] = value.index_select(0, rows)
 
     output.zero_()
-    if share_request_kv:
+    if share_request_kv or STABLE_BATCH:
         first = 0
         while first < num_tokens:
             request = requests[first]
@@ -53,6 +65,7 @@ def dense_paged_qsa(
                     first,
                     last,
                     scale,
+                    replay_width=token_budget if STABLE_BATCH else 0,
                 )
             first = last
 
@@ -73,12 +86,15 @@ def dense_paged_qsa(
         output[row].copy_(torch.bmm(probabilities, values).squeeze(1))
 
 
-def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale):
+def _dense_request(query, output, key_cache, value_cache, table, page_size, positions, first, last, scale,
+                   *, replay_width=0, device_positions=None):
     """Share one paged K/V gather across a block of queries from the same request."""
+    if replay_width and (last - first > MAX_VERIFY_WIDTH or first == last or positions[first] <= 0):
+        replay_width = 0
     for start in range(first, last, 64):
         end = min(start + 64, last)
         row_positions = positions[start:end]
-        width = max(row_positions) + 1
+        width = (row_positions[-1] if device_positions is not None else max(row_positions)) + 1
         if not width:
             continue
         columns = torch.arange(width, device=query.device)
@@ -86,21 +102,22 @@ def _dense_request(query, output, key_cache, value_cache, table, page_size, posi
         offsets = columns % page_size
         keys = key_cache[pages, offsets].transpose(0, 1)
         values = value_cache[pages, offsets].transpose(0, 1)
-        row_pos = torch.tensor(row_positions, dtype=torch.int32, device=query.device)
+        row_pos = (torch.tensor(row_positions, dtype=torch.int32, device=query.device)
+                   if device_positions is None else device_positions[start:end].int())
         allowed = columns[None, :] <= row_pos[:, None]
-        _shared_key_attention(query[start:end], keys, values, allowed, output[start:end], scale)
-        if min(row_positions) < 0:
+        _shared_key_attention(query[start:end], keys, values, allowed, output[start:end], scale, replay_width)
+        if device_positions is None and min(row_positions) < 0:
             output[start:end].masked_fill_(row_pos[:, None, None] < 0, 0)
 
 
-def _shared_key_attention(query, keys, values, allowed, output, scale):
+def _shared_key_attention(query, keys, values, allowed, output, scale, replay_width=0):
     rows, _, dim = query.shape
     kv_heads = keys.shape[0]
     queries = query.reshape(rows, kv_heads, -1, dim).transpose(0, 1).flatten(1, 2)
     scores = torch.bmm(queries * scale, keys.transpose(1, 2)).float()
     scores = scores.reshape(kv_heads, rows, -1, keys.shape[1])
     scores.masked_fill_(~allowed[None, :, None, :], torch.finfo(scores.dtype).min)
-    weights = scores.softmax(dim=-1).to(values.dtype).flatten(1, 2)
+    weights = _attention_softmax(scores, replay_width).to(values.dtype).flatten(1, 2)
     attended = torch.bmm(weights, values).reshape(kv_heads, rows, -1, dim)
     output.copy_(attended.transpose(0, 1).reshape_as(output))
 

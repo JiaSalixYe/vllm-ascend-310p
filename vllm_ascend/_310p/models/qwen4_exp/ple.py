@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+# Modified for Qwen4 on Ascend 310P (community fork).
 
 """Eager PLE hash and gate for the 310P Qwen4 backend."""
 
@@ -8,6 +9,7 @@ import math
 import torch
 
 from . import prefill
+from .execution import MAX_VERIFY_WIDTH, STABLE_BATCH, batch_splits
 
 from vllm_ascend.models.qwen4_exp.ops import grouped_gemma_rmsnorm
 
@@ -60,6 +62,40 @@ def ple_ngram_ids(
     return ids if return_cpu else ids.to(device=device)
 
 
+def _ple_sum_splits(lengths):
+    """Keep prefills intact and give verification the one-token reduction order."""
+    parts = []
+    for length in lengths:
+        size = int(length)
+        if size <= 0:
+            return ()
+        if size > MAX_VERIFY_WIDTH:
+            parts.append(size)
+        else:
+            parts.extend([2] * (size // 2))
+            if size % 2:
+                parts.append(1)
+    return tuple(parts) if len(parts) > 1 else ()
+
+
+def _stable_ple_sum(products):
+    # On 310P the FP32 reduction over 2048 features changes order when
+    # more than two four-stream tokens share the launch. Only split rows,
+    # never features. No device values are read by the scheduler.
+    rows = products.shape[0]
+    fp32 = products.float()
+    if rows <= 2 or products.shape[1:] != (4, 2048):
+        return fp32.sum(dim=-1)
+    if rows <= MAX_VERIFY_WIDTH:
+        parts = fp32.split(2)
+    else:
+        sizes = batch_splits("ple_310_sum_splits")
+        if not sizes or sum(sizes) != rows:
+            return fp32.sum(dim=-1)
+        parts = fp32.split(sizes)
+    return torch.cat([part.sum(dim=-1) for part in parts], dim=0)
+
+
 def ple_gate(
     key: torch.Tensor,
     value: torch.Tensor,
@@ -78,7 +114,8 @@ def ple_gate(
             and value.shape == (hidden.shape[0], 2048) and key.dtype == hidden.dtype == dtype == torch.float16
             and prefill.optimized())
     products = key_norm * query_norm if fast else (key_norm.float() * query_norm.float()).to(dtype)
-    dot = products.float().sum(dim=-1).to(dtype).float() / math.sqrt(width)
+    total = _stable_ple_sum(products) if STABLE_BATCH else products.float().sum(dim=-1)
+    dot = total.to(dtype).float() / math.sqrt(width)
     dot = dot.to(dtype).float()
     magnitude = dot.abs().clamp_min(1e-6).sqrt().to(dtype)
     gate = torch.sigmoid(dot.sign() * magnitude.float()).to(dtype)

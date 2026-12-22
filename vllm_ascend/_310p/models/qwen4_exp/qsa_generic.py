@@ -125,7 +125,8 @@ def _prefill(query, output, cache, table, index_query, groups, group_table, posi
     # Keep decode, short tails and unfamiliar layouts on the reference path.
     if stop - first < qsa_fallback._SPARSE_ROWS_PER_TILE or ratio != 4 or budget % ratio:
         return False
-    if logical[first:stop] != list(range(logical[first], logical[first] + stop - first)):
+    expected = range(logical[first], logical[first] + stop - first)
+    if logical[first:stop] != (expected if isinstance(logical, range) else list(expected)):
         return False
     try:
         k, pitch = flat_kv.flat(cache[0])

@@ -1,4 +1,4 @@
-# Modified for Qwen4 TP2 on Ascend 310P (community fork).
+# Modified for Qwen4 on Ascend 310P (community fork).
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # mypy: ignore-errors
@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch_npu
-from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+from vllm_ascend._310p.models.qwen4_exp.execution import DEVICE_QSA_METADATA, OPTIMIZED
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
@@ -75,6 +75,28 @@ from vllm_ascend.worker.v2.input_batch import mamba_prefill_checkpoint_fields
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
 _ATTENTION_BLOCK_SIZE_LIMIT = 128 * 128
+
+
+def _block_table_width_310p(spec, uses_slots, full_width, required):
+    # QSA's raw-key ring owns one physical block per request. Its private
+    # table is gathered along with the full KV table on request reordering.
+    # Only the ring builder addresses it, always through column zero.
+    if DEVICE_QSA_METADATA and not uses_slots and required > 0 and is_circular_kv_cache_spec(spec):
+        return required
+    return max(full_width, required)
+
+
+def _align_qsa_indexer_page(group, builder):
+    """Match compressed QSA slots to the page-major 310P allocation."""
+    if OPTIMIZED or group.backend.get_name() != "QWEN4_EXP_QSA_INDEXER" or builder.is_circular_buffer:
+        return
+    # init_attn_backend builds this indexer for the backend's smaller kernel
+    # blocks. The 310P runner keeps whole manager pages and skips remapping
+    # the table, so the compressed slot stride must use that same geometry.
+    spec = group.kv_cache_spec
+    if spec.num_states * builder.compress_ratio != spec.block_size:
+        raise ValueError("Compressed QSA slots do not cover a whole manager page")
+    builder.storage_block_size = spec.num_states
 
 
 def _post_update_cpu(
@@ -851,8 +873,9 @@ class NPUModelRunner310V2(NPUModelRunner):
                     spec.max_num_blocks_per_req(self.vllm_config,self.max_model_len),
                     spec.block_size,token_alignment=spec.block_table_token_alignment)
             print('P16_TABLE',len(max_num_blocks_per_group),max_num_blocks,required,flush=True)
-            max_num_blocks=max(max_num_blocks,required)
-            max_num_blocks_per_group.append(max_num_blocks)
+            max_num_blocks_per_group.append(
+                _block_table_width_310p(spec, slot_mapping_enabled[-1], max_num_blocks, required)
+            )
 
         self.attn_groups, attn_cg_support, self.kernel_block_sizes = init_attn_backend(
             kv_cache_config, self.vllm_config, self.device
@@ -906,6 +929,7 @@ class NPUModelRunner310V2(NPUModelRunner):
             for attn_group in groups:
                 for builder in attn_group.metadata_builders:
                     builder.block_table_is_kernel_granular = True
+                    _align_qsa_indexer_page(attn_group, builder)
         if self.speculator is not None:
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
@@ -1262,6 +1286,8 @@ class NPUModelRunner310V2(NPUModelRunner):
             num_computed = int(self.req_states.num_computed_tokens_np[req_idx])
             prefill_len = int(prefill_len_np[batch_idx])
             if num_computed < prefill_len:
+                if not OPTIMIZED and num_computed + end - start > prefill_len:
+                    raise ValueError("Qwen4 prefill cannot read draft placeholders. Use the 310P prefill scheduler.")
                 needs_host_copy = True
                 has_prefill = True
                 self.input_ids_cpu[start:end].copy_(

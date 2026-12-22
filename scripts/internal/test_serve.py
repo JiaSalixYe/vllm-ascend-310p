@@ -80,6 +80,11 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         small = run(model, cpus=1)
         assert small.count("--cpus=1 ") == 1 + int(release)
         assert "--cpus=2 " not in small and "--cpus=8 " not in small
+        assert "UnpaddedPrefillScheduler" in run(model, MAX_NUM_SEQS="4")
+        assert "--scheduler-cls" not in run(model, MAX_NUM_SEQS="4", mode="eager")
+        ordinary = run(model)
+        assert "QWEN4_QSA_METADATA=" not in ordinary
+        assert ordinary.count("QWEN4_PLE_INDICES=exact") == 1
         for selected in ("tp2", "generic"):
             opts = run(model, route=selected)
             assert opts.count("QWEN4_PLE_INDICES=exact") == 1 and "QWEN4_PATH=" + selected in opts
@@ -93,6 +98,9 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         for invalid in ("", "1", "auto"):
             run(model, PLE_INDICES=invalid, status=2, error="QWEN4_PLE_INDICES")
             run(model, PLE_LOOKUP=invalid, status=2, error="QWEN4_PLE_LOOKUP")
+        run(model, QSA_METADATA="device", status=2, error="generic")
+        run(model, route="generic", QSA_METADATA="host", status=2, error="QWEN4_QSA_METADATA")
+        assert "QWEN4_QSA_METADATA=device" in run(model, route="generic", QSA_METADATA="device")
         run(model, prefill="unknown", status=2)
         for bad in ("", "0", "1", "3", "6", "08", "12", "32", "-2", "2+2"):
             run(model, tp=bad, status=2)
@@ -105,6 +113,59 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, tp="2", route="generic", prefill="p96", status=2)
         run(model, mode="eager", status=2)
         run(model, route="generic", mode="invalid", status=2)
+        for value in ("", "0", "8", "9", "10", "-1", "02", "1+1"):
+            run(model, MTP_K=value, status=2)
+        for mode in ("graph", "eager"):
+            run(model, route="generic", mode=mode, MTP_K="2", status=2)
+        run(model, route="tp2", MTP_K="2", status=2)
+        run(model, route="tp2", MTP_K="7", status=2)
+        run(model, route="generic", MTP_K="7", MAX_NUM_BATCHED_TOKENS="7", status=2)
+        for k in range(3, 8):
+            multi = run(model, MTP_K=str(k), MTP_DRAFT="graph", MTP_ROUTER="rowwise", MTP_QSA="batch")
+            assert "QWEN4_PATH=generic" in multi and "P29_BATCH=1" not in multi
+            assert "QWEN4_MTP_PREPARE=npu" in multi and "QWEN4_MTP_DRAFT=graph" in multi
+            assert "QWEN4_MTP_ROUTER=rowwise" in multi and f"QWEN4_MTP_K={k}" in multi
+            assert f'"num_speculative_tokens":{k}' in multi and f'"cudagraph_capture_sizes":[{k + 1}]' in multi
+        run(model, GDN_ALIGN="1", status=2)
+        run(model, GDN_ALIGN="tail", status=2)
+        run(model, route="generic", GDN_ALIGN="2", status=2)
+        run(model, MTP_PREPARE="npu", status=2)
+        run(model, MTP_DRAFT="graph", status=2)
+        run(model, BATCH_MODE="", status=2)
+        run(model, BATCH_MODE="invalid", status=2)
+        run(model, route="tp2", BATCH_MODE="stable", status=2)
+        assert "QWEN4_PATH=generic" in run(model, BATCH_MODE="stable")
+        assert "QWEN4_PATH=tp2" in run(model, BATCH_MODE="native")
+        run(model, route="generic", MTP_DRAFT="invalid", status=2)
+        run(model, route="generic", MTP_DRAFT="graph", MAX_MODEL_LEN="2048", status=2)
+        run(model, route="generic", MTP_DRAFT="graph", MTP_K="2", MTP_PREPARE="host", status=2)
+        run(model, route="generic", prefill="eager", MTP_DRAFT="graph", status=2)
+        run(model, route="generic", prefill="eager", MTP_QSA="batch", status=2)
+        for mode in ("eager", "graph", "eager-mtp"):
+            run(model, route="generic", mode=mode, MTP_DRAFT="graph", status=2)
+        run(model, MTP_ARGMAX="local", status=2)
+        run(model, route="tp2", MTP_ARGMAX="local", status=2)
+        run(model, route="generic", MTP_ARGMAX="invalid", status=2)
+        run(model, route="generic", prefill="eager", MTP_ARGMAX="local", status=2)
+        for mode in ("graph", "eager"):
+            run(model, route="generic", mode=mode, MTP_ARGMAX="local", status=2)
+        assert "use_local_argmax_reduction" not in run(model)
+        run(model, route="generic", MTP_K="1", MTP_PREPARE="npu", status=2)
+        run(model, route="generic", MTP_K="2", MTP_PREPARE="bad", status=2)
+        run(model, MTP_QSA="batch", status=2)
+        for mode in ("eager", "graph", "eager-mtp"):
+            run(model, route="generic", mode=mode, MTP_QSA="batch", status=2)
+        run(model, route="tp2", MTP_QSA="batch", status=2)
+        run(model, MTP_K="2", MTP_QSA="invalid", status=2)
+        run(model, mode="eager-mtp", MTP_K="2", MTP_QSA="batch", status=2)
+        run(model, MTP_ROUTER="rowwise", status=2)
+        run(model, route="generic", MTP_K="1", MTP_ROUTER="rowwise", status=2)
+        run(model, mode="eager-mtp", MTP_K="2", MTP_ROUTER="rowwise", status=2)
+        run(model, MTP_K="2", MTP_ROUTER="bad", status=2)
+        assert "QWEN4_MTP_ROUTER=padded" in run(model, MTP_K="2", MTP_ROUTER="padded")
+        run(model, MAX_MODEL_LEN="2", MTP_K="2", status=2)
+        run(model, MAX_NUM_BATCHED_TOKENS="2", MTP_K="2", status=2)
+        assert "QWEN4_PATH=tp2" in run(model, MTP_K="1")
         run(model, route="generic", QSA="invalid", status=2)
         assert "QWEN4_QSA=local " in run(model, route="generic", QSA="local")
         assert "QWEN4_QSA=" not in run(model, route="tp2", QSA="local")
@@ -122,6 +183,47 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             route = "generic" if tp == "2" else None
             assert "--runtime=ascend" not in run(model, "--check", tp=tp, route=route)
             multi = run(model, tp=tp, route=route)
+            assert "QWEN4_BATCH_MODE=" not in multi
+            assert "QWEN4_BATCH_MODE=stable" in run(model, tp=tp, route=route, BATCH_MODE="stable")
+            assert "use_local_argmax_reduction" not in multi
+            assert "QWEN4_MTP_DRAFT=" not in multi
+            for k in ("1", "2"):
+                draft = run(model, tp=tp, route=route, MTP_DRAFT="graph", MTP_K=k)
+                assert "QWEN4_MTP_DRAFT=graph" in draft and "QWEN4_PATH=generic" in draft
+                assert ("QWEN4_MTP_PREPARE=npu" in draft) == (k != "1")
+            for k, mode in (("1", "graph-mtp"), ("2", "eager-mtp")):
+                local = run(model, tp=tp, route=route, mode=mode, MTP_K=k, MTP_ARGMAX="local")
+                assert f'"num_speculative_tokens":{k},"use_local_argmax_reduction":true' in local
+            assert "QWEN4_MTP_ROUTER=" not in multi
+            assert "--scheduler-cls" not in multi and "QWEN4_MTP_QSA=" not in multi
+            k1 = run(model, tp=tp, route=route, MTP_QSA="batch")
+            assert "QWEN4_PATH=generic" in k1 and "QWEN4_MTP_QSA=batch" in k1
+            assert "QWEN4_MTP_ROUTER=" not in k1 and "P29_BATCH=1" not in k1
+            assert '"num_speculative_tokens":1' in k1 and '"cudagraph_capture_sizes":[2]' in k1
+            aligned = run(model, tp=tp, MTP_K="2", MTP_QSA="batch", GDN_ALIGN="1")
+            assert "--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.AlignedPrefillScheduler" in aligned
+            assert "QWEN4_MTP_QSA=batch" in aligned
+            assert "QWEN4_MTP_PREPARE=npu" in aligned
+            for draft_mode in ("graph-mtp", "eager-mtp"):
+                device = run(model, tp=tp, route=route, mode=draft_mode, MTP_K="2")
+                assert "QWEN4_MTP_PREPARE=npu" in device and "QWEN4_PATH=generic" in device
+                host = run(model, tp=tp, route=route, mode=draft_mode, MTP_K="2", MTP_PREPARE="host")
+                assert "QWEN4_MTP_PREPARE=" not in host
+            for k in ("1", "2"):
+                tail = run(model, tp=tp, route=route, MTP_K=k, MTP_QSA="batch", GDN_ALIGN="tail")
+                assert "--scheduler-cls vllm_ascend._310p.models.qwen4_exp.scheduler.TailAlignedPrefillScheduler" in tail
+                assert "QWEN4_PATH=generic" in tail and "QWEN4_MTP_QSA=batch" in tail
+            assert "QWEN4_MTP_ROUTER=rowwise" in run(model, tp=tp, MTP_K="2", MTP_ROUTER="rowwise")
+            eager = run(model, tp=tp, mode="eager-mtp", MTP_K="3")
+            assert "--enforce-eager" in eager and '"num_speculative_tokens":3' in eager
+            assert "QWEN4_MTP_PREPARE=npu" in eager and "QWEN4_MTP_ROUTER=" not in eager
+            for mode in ("graph-mtp", "eager-mtp"):
+                k2 = run(model, tp=tp, mode=mode, MTP_K="2")
+                assert "QWEN4_PATH=generic" in k2 and "P29_BATCH=1" not in k2
+                assert "--num-gpu-blocks-override" not in k2
+                assert '"num_speculative_tokens":2' in k2
+                assert ('"cudagraph_capture_sizes":[3]' in k2) == (mode == "graph-mtp")
+                assert ("--enforce-eager" in k2) == (mode == "eager-mtp")
             devices = ",".join(map(str, range(int(tp))))
             assert f"ASCEND_VISIBLE_DEVICES={devices} " in multi
             assert f"--tensor-parallel-size {tp} " in multi and f"QWEN4_TP={tp} " in multi
@@ -129,6 +231,10 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "--max-model-len 9216" in multi and "QWEN4_PATH=generic" in multi
             assert "--max-num-seqs 1 " in multi and "--max-num-batched-tokens 256 " in multi
             assert "--num-gpu-blocks-override 64 " in multi
+            for options in (dict(MTP_K="7"),):
+                assert "--num-gpu-blocks-override" not in run(model, tp=tp, **options)
+                explicit = run(model, tp=tp, NUM_GPU_BLOCKS="96", **options)
+                assert "--num-gpu-blocks-override 96 " in explicit
             tuned = run(model, tp=tp, MAX_MODEL_LEN="262145", MAX_NUM_BATCHED_TOKENS="4096", MAX_NUM_SEQS="4")
             assert "--max-model-len 262145 " in tuned and "--max-num-seqs 4 " in tuned
             assert "--max-num-batched-tokens 4096 " in tuned and "--num-gpu-blocks-override" not in tuned
@@ -137,12 +243,14 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert "--num-gpu-blocks-override 128 " in run(model, tp=tp, NUM_GPU_BLOCKS="128")
             assert "--num-gpu-blocks-override" not in run(model, tp=tp, NUM_GPU_BLOCKS="auto")
             assert "P29_BATCH=1" not in multi and "QWEN4_PREFILL=generic" in multi
+            assert "--enable-expert-parallel" not in multi
             assert "--memory=18g --memory-swap=18g" in multi
             for mode in ("graph-mtp", "graph", "eager-mtp", "eager"):
                 cmd = multi if mode == "graph-mtp" else run(model, tp=tp, route=route, mode=mode)
                 assert ("--speculative-config" in cmd) == mode.endswith("mtp")
                 assert ("--enforce-eager" in cmd) == mode.startswith("eager")
                 assert ("--compilation-config" in cmd) == mode.startswith("graph")
+                assert ('"mode":0' in cmd) == (mode == "graph")
                 if mode.startswith("graph"):
                     width = 2 if mode.endswith("mtp") else 1
                     assert f'"cudagraph_capture_sizes":[{width}]' in cmd
@@ -164,6 +272,13 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert precheck.count("/kernel/ascend310p/") == 4
         assert "--max-model-len 262145 --max-num-batched-tokens 4096" in launch
         assert "--num-gpu-blocks-override 240" in launch and "--max-num-seqs 1 " in launch
+        assert '"num_speculative_tokens":1' in launch and '"cudagraph_capture_sizes":[2]' in launch
+        assert "QWEN4_MTP_ROUTER=" not in launch
+        assert "QWEN4_MTP_PREPARE=" not in launch
+        assert "QWEN4_MTP_DRAFT=" not in launch
+        assert "QWEN4_BATCH_MODE=" not in launch
+        assert "--enable-expert-parallel" not in launch
+        assert "--scheduler-cls" not in launch and "QWEN4_MTP_QSA=" not in launch
         assert "QWEN4_PATH=tp2" in launch and "P29_BATCH=1" in launch
         assert "--tensor-parallel-size 2" in launch and "--speculative-config" in launch
         assert "QWEN4_PREFILL=p96" in launch and "--no-async-scheduling" in launch

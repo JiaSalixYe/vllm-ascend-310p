@@ -51,7 +51,666 @@ def helpers(path, *names):
     return scope
 
 
+class PageLayoutTest(unittest.TestCase):
+    def test_only_unmapped_qsa_rings_use_compact_tables(self):
+        env = helpers("worker/v2/model_runner.py", "_block_table_width_310p")
+        env["is_circular_kv_cache_spec"] = lambda spec: spec == "ring"
+        width = env["_block_table_width_310p"]
+        for enabled in (False, True):
+            env["DEVICE_QSA_METADATA"] = enabled
+            self.assertEqual(width("ring", False, 8192, 1), 1 if enabled else 8192)
+            self.assertEqual(width("ring", False, 4096, 0), 4096)
+            self.assertEqual(width("ring", True, 8192, 1), 8192)
+            self.assertEqual(width("mamba", False, 171, 173), 173)
+            self.assertEqual(width("main", True, 171, 170), 171)
+
+    def test_compressed_indexer_uses_310p_page_stride(self):
+        env = helpers("worker/v2/model_runner.py", "_align_qsa_indexer_page")
+        align = env["_align_qsa_indexer_page"]
+        group = NS(backend=NS(get_name=lambda: "QWEN4_EXP_QSA_INDEXER"))
+        for page in (1152, 640, 384, 256):
+            group.kv_cache_spec = NS(block_size=page, num_states=page // 4)
+            for tuned, ring in ((True, False), (False, True), (False, False)):
+                env["OPTIMIZED"] = tuned
+                builder = NS(storage_block_size=32, is_circular_buffer=ring, compress_ratio=4)
+                align(group, builder)
+                self.assertEqual(builder.storage_block_size, 32 if tuned or ring else page // 4)
+            group.kv_cache_spec.num_states -= 1
+            with self.assertRaises(ValueError):
+                align(group, builder)
+        align(NS(backend=NS(get_name=lambda: "GDN")), NS())
+
+class StableProjectionTest(unittest.TestCase):
+    def test_replicated_gate(self):
+        from itertools import accumulate
+        from unittest.mock import Mock
+
+        scope = helpers("../models/qwen4_exp/model.py", "_install_scalar_gate", "_gate_segments")
+        segments = scope["_gate_segments"]
+
+        def layout(*lengths):
+            ends = [0, *accumulate(lengths)]
+            plan = [NS(query_start=a, query_end=b) for a, b in zip(ends, ends[1:])]
+            return segments({"other": None, "attention": NS(qsa_request_plan=plan)}, ends[-1])
+
+        self.assertFalse(segments(None, 159))
+        self.assertFalse(layout(159))
+        self.assertFalse(layout(512, 512))
+        self.assertFalse(segments({"g": NS(qsa_request_plan=[NS(query_start=1, query_end=2),
+                                                             NS(query_start=2, query_end=129)])}, 129))
+        self.assertEqual(layout(3, 52, 52, 52), ((0, 159, True),))
+        self.assertEqual(layout(3, 960), ((0, 3, True), (3, 963, False)))
+        self.assertEqual(layout(*([128] * 9)), ((0, 1024, True), (1024, 1152, True)))
+        rng = torch.Generator().manual_seed(310)
+        x = torch.randn(2051, 2048, generator=rng).half()
+        w = torch.randn(1, 2048, generator=rng).half()
+        reference = (x.float() * w.float()).sum(-1, keepdim=True).half()
+        for stable in (False, True):
+            scope["STABLE_BATCH"] = stable
+            native = Mock(return_value=(object(), None))
+            scope["_gate_layout"] = lambda n: layout(*([1] * n))
+            gate = NS(forward=native, weight=w, bias=None)
+            scope["_install_scalar_gate"](gate)
+            for n in (1, 52, 110, 128, 129, 159, 1024, 1025, 2051):
+                if not stable and n > 128:
+                    self.assertIs(gate.forward(x[:n]), native.return_value)
+                else:
+                    y, bias = gate.forward(x[:n])
+                    self.assertIsNone(bias)
+                    torch.testing.assert_close(y, reference[:n], atol=0, rtol=0)
+            self.assertEqual(native.call_count, 0 if stable else 5)
+            for other in (x[:52].float(), x[:52, :1024], x[:52, None]):
+                self.assertIs(gate.forward(other), native.return_value)
+            scope["_gate_layout"] = lambda n: layout(n)
+            self.assertIs(gate.forward(x[:1024]), native.return_value)
+            gate.bias = torch.tensor(1.0)
+            self.assertIs(gate.forward(x[:52]), native.return_value)
+
+        scope["STABLE_BATCH"] = True
+        scope["_gate_layout"] = lambda n: layout(3, 960, 52)
+        gate = NS(forward=lambda a: (a[:, :1], None), weight=w, bias=None)
+        scope["_install_scalar_gate"](gate)
+        y, _ = gate.forward(x[:1015])
+        want = torch.cat((reference[:3], x[3:963, :1], reference[963:1015]))
+        torch.testing.assert_close(y, want, atol=0, rtol=0)
+
+    def test_moe_dispatch_shapes(self):
+        from qwen4_exp.execution import moe_splits
+        paths = helpers("quantization/methods/w8a8_dynamic.py", "_dispatch_segments")
+        split = paths["_dispatch_segments"]
+        for lengths in ([0, 3], [4, -1], [43], [1, 7], [52, 52], [128, 1024]):
+            self.assertEqual(moe_splits(lengths, lengths, [True] * len(lengths)), ())
+        for lengths, totals, active, expected in (
+            ([960, 64], [4735, 5137], [True, True], ()),
+            ([960, 64], [4735, 64], [True, True], (960, 64)),
+            ([64, 64], [4735, 5137], [True, True], ()),
+            ([3, 960, 64, 52], [3025, 4735, 5137, 52], [False, True, True, True], (3, 1024, 52)),
+            ([3, 52, 52, 52], [3025, 52, 52, 52], [False, True, True, True], (3, 104, 52)),
+        ):
+            self.assertEqual(moe_splits(lengths, totals, active), expected)
+        for lengths, sizes in (
+            ([3, 52, 52, 52], (3, 104, 52)), ([8, 8, 8, 8], (8, 8, 8, 8)),
+            ([3, 3, 3, 3], (6, 6)), ([7, 9, 118, 1, 1, 1], (7, 127, 3)),
+            ([3, 43, 1024, 128, 4], (3, 43, 1152, 4)), ([64, 64], (64, 64)),
+        ):
+            self.assertEqual(moe_splits(lengths, lengths, [True] * len(lengths)), sizes)
+            calls = []
+
+            def dispatch(layer, x, w, ids):
+                self.assertIs(layer, fake)
+                calls.append(x.shape[0])
+                return NS(routed_out=x * w + ids, before_dispatch_evt=len(calls),
+                          before_gmm2_evt=len(calls), before_combine_evt=len(calls),
+                          shared_activation_overlap_start_evt=len(calls),
+                          expert_tokens=ids.bincount(minlength=16).cumsum(0))
+
+            fake = object()
+            x = torch.arange(sum(sizes)).float()
+            w, k = x.flip(0), (x.long() * 17 % 13)
+            out = split(dispatch, fake, x, w, k, sizes)
+            self.assertEqual(tuple(calls), sizes)
+            self.assertTrue(torch.equal(out.routed_out, x * w + k))
+            self.assertEqual(out.before_dispatch_evt, 1)
+            self.assertEqual(out.shared_activation_overlap_start_evt, len(sizes))
+            self.assertEqual(out.before_combine_evt, len(sizes))
+            self.assertTrue(torch.equal(out.expert_tokens, k.bincount(minlength=16).cumsum(0)))
+
+
+class DraftGraphTest(unittest.TestCase):
+    def test_replay_skips_host_lengths(self):
+        scope = helpers("worker/v2/spec_decode/mtp_speculator.py", "_multi_step_decode")
+        scope.update(get_async_mtp_commit=lambda: None, CUDAGraphMode=NS(FULL=1, NONE=0))
+        descriptor = NS(cg_mode=0, num_tokens=1, num_reqs=1)
+        graph = NS(graph=object())
+        steps = []
+        spec = NS(_draft_pages=object(), _draft_graphs={1: graph}, advance_draft_positions=True,
+                  _set_draft_step=steps.append)
+
+        def generate(*args, **kwargs):
+            self.assertIs(spec._next_graph, graph)
+            self.assertEqual(args, (1, 1, None, None, None))
+            self.assertEqual(kwargs["num_speculative_steps"], k)
+
+        # The fake spec has no host lengths, input metadata or index mapping.
+        spec._generate_draft = generate
+        for k in range(2, 8):
+            steps.clear()
+            scope["_multi_step_decode"](spec, 1, False, descriptor, None, None, k)
+            self.assertEqual(steps, list(range(1, k)))
+            self.assertIsNone(spec._next_graph)
+
+        def abort(*args, **kwargs):
+            raise RuntimeError("interrupted")
+
+        spec._generate_draft = abort
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            scope["_multi_step_decode"](spec, 1, False, descriptor, None, None, 2)
+        self.assertIsNone(spec._next_graph)
+
+    def test_draft_eager_metadata_after_rejection(self):
+        scope = helpers("worker/v2/spec_decode/mtp_speculator.py", "_multi_step_decode")
+        scope.update(get_async_mtp_commit=lambda: None, CUDAGraphMode=NS(FULL=1, NONE=0))
+        lengths = torch.tensor([31, 47, 0], dtype=torch.int32)
+        descriptor = NS(cg_mode=0, num_tokens=2, num_reqs=2)
+        steps, bounds = [], []
+
+        def metadata(**kwargs):
+            bounds.append(kwargs["seq_lens_cpu_upper_bound"])
+            return {}
+
+        spec = NS(_draft_pages=None, advance_draft_positions=True,
+                  _last_num_rejected_cpu=torch.tensor([3, 1]), _device_second_draft=False,
+                  input_buffers=NS(positions=torch.arange(2), query_start_loc=torch.arange(3)),
+                  idx_mapping=torch.arange(2), _compute_draft_slot_mappings=lambda *a: {},
+                  _set_draft_step=steps.append, _build_draft_attn_metadata=metadata,
+                  _generate_draft=lambda *a, **kw: None)
+        scope["_multi_step_decode"](spec, 2, False, descriptor, None, lengths, 4)
+        self.assertEqual(steps, [1, 2, 3])
+        self.assertEqual(len(bounds), 3)
+        self.assertTrue(all(x is bounds[0] for x in bounds))
+        self.assertEqual(bounds[0].tolist(), [28, 46, 0])
+        self.assertEqual(lengths.tolist(), [31, 47, 0])
+
+    def test_eligibility(self):
+        from qwen4_exp.draft_graph import eligible
+
+        for k in range(1, 8):
+            batch = dict(num_tokens=k + 1, num_tokens_after_padding=k + 1, is_dummy=False, num_reqs=1,
+                         num_reqs_after_padding=1, num_draft_tokens_per_req=[k], is_prefilling_np=[False])
+            for width in (1, k + 1):
+                self.assertTrue(eligible(NS(**batch), k, width))
+                for change in (dict(num_tokens=k), dict(num_reqs=2), dict(num_reqs_after_padding=2),
+                               dict(is_dummy=True), dict(is_prefilling_np=[True]), dict(num_tokens_after_padding=k+2),
+                               dict(num_draft_tokens_per_req=None), dict(num_draft_tokens_per_req=[k - 1])):
+                    self.assertFalse(eligible(NS(**(batch | change)), k, width))
+            self.assertFalse(eligible(NS(**batch), k, k + 2))
+
+    def test_live_pages(self):
+        from qwen4_exp.draft_graph import PageRows
+        from qwen4_exp.qsa_fallback import refresh_rows
+
+        for size, length in ((5, 13), (288, 16384), (1152, 65536)):
+            plan = PageRows(length, size, "cpu")
+            address = plan.rows.data_ptr()
+            for last in (0, size - 1, size, length - 1, size - 2):
+                # Only the current request's allocated pages are available.
+                pages = torch.arange(last // size + 1, dtype=torch.int32).flip(0) + 5
+                limit = torch.tensor([last])
+                ref = torch.empty_like(plan.rows)
+                for _ in range(2):
+                    refresh_rows(ref, plan.columns, pages, size, limit)
+                    plan.refresh(pages, limit)
+                    self.assertEqual(plan.rows.data_ptr(), address)
+                    torch.testing.assert_close(plan.rows, ref, rtol=0, atol=0)
+                    pages.add_(3)
+
+    def test_target_page_refresh(self):
+        from qwen4_exp.qsa_fallback import refresh_rows
+
+        layouts = {}
+        original = torch.Tensor.index_select
+        for length, size in ((1, 256), (19, 8), (19, 4), (9216, 384), (65536, 1152),
+                             (65536, 640), (65536, 256), (16384, 288), (16384, 96)):
+            columns = torch.arange(length)
+            dest = torch.empty_like(columns)
+            address = dest.data_ptr()
+            for end in (0, size - 1, size, length - 1, length // 2, 1, 0):
+                last = torch.tensor([min(end, length - 1)])
+                count = int(last[0]) // size + 1
+                # Exactly the allocated prefix. Change owners in place,
+                # then replace the table and rewind after a rejection.
+                table = torch.arange(count * 2, dtype=torch.int32).flip(0)[::2]
+                reads = []
+
+                def record(tensor, dim, indices):
+                    if tensor is table:
+                        reads.append(indices.numel())
+                    return original(tensor, dim, indices)
+
+                for _ in range(2):
+                    ref = torch.empty_like(dest)
+                    refresh_rows(ref, columns, table, size, last)
+                    with patch.object(torch.Tensor, "index_select", record):
+                        refresh_rows(dest, columns, table, size, last, layouts=layouts)
+                    self.assertEqual(dest.data_ptr(), address)
+                    self.assertTrue(torch.equal(dest, ref))
+                    table.add_(13)
+                self.assertEqual(reads, [(length + size - 1) // size] * 2)
+        self.assertEqual(len(layouts), 9)
+
+    def test_replay_refreshes_after_rejection(self):
+        from qwen4_exp.draft_graph import DraftGraph
+        from unittest.mock import Mock
+
+        raw = NS(key_cache=torch.empty(4, 8, 1, 16), rope_position_cache=None)
+        groups = NS(kv_cache=torch.empty(9, 1, 2, 16))
+        layer = NS(kv_cache=torch.empty(2, 9, 8, 1, 16).unbind(),
+                   indexer=NS(raw_key_cache=raw, compressed_key_cache=groups))
+        buffers = NS(positions=torch.zeros(3), input_ids=torch.zeros(3), seq_lens=torch.zeros(1, dtype=torch.int32))
+        spec = NS(max_model_len=23, input_buffers=buffers, hidden_states=torch.zeros(3, 16))
+        with patch.object(torch, "npu", NS(Stream=Mock()), create=True):
+            graph = DraftGraph(spec, layer, 1)
+        graph.graph = Mock()
+        graph.reused = True
+        pages = (torch.tensor([5, 7, 2]), torch.tensor([3]), torch.tensor([6, 4, 8]))
+        for pos in (7, 8, 9, 7, 8, 15, 16, 22, 0):
+            buffers.seq_lens.fill_(pos + 1)
+            graph.replay_next(spec, pages)
+            self.assertEqual(graph.positions.item(), pos)
+            self.assertEqual(graph.raw_page.item(), 3)
+            self.assertEqual(graph.slots.item(), pages[0][pos // 8] * 8 + pos % 8)
+            last = max(0, (pos + 1) // 4 - 1)
+            self.assertEqual(graph.groups.rows[-1], pages[2][last // 2] * 2 + last % 2)
+        self.assertEqual(graph.graph.replay.call_count, 9)
+        buffers.input_ids = buffers.input_ids.clone()
+        with self.assertRaisesRegex(RuntimeError, "storage changed"):
+            graph.replay_next(spec, pages)
+        self.assertEqual(graph.graph.replay.call_count, 9)
+
+    def test_verify_capture_and_page_replacement(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from qwen4_exp.draft_graph import DraftGraph
+
+        raw = NS(prefix="raw", key_cache=torch.empty(4, 8, 1, 16), rope_position_cache=None)
+        groups = NS(prefix="groups", kv_cache=torch.empty(9, 1, 2, 16))
+        layer = NS(layer_name="main", kv_cache=torch.empty(2, 9, 8, 1, 16).unbind(),
+                   indexer=NS(raw_key_cache=raw, compressed_key_cache=groups))
+        buffers = NS(positions=torch.arange(4), input_ids=torch.zeros(4))
+        spec = NS(max_model_len=23, input_buffers=buffers, hidden_states=torch.zeros(4, 16))
+        npu = NS(Stream=Mock(), current_stream=Mock(), NPUGraph=Mock(), graph=lambda *a, **kw: nullcontext())
+        pages = (torch.tensor([[5, 7, 2]]), torch.tensor([[3]]), torch.tensor([[6, 4, 8]]))
+        info = dict(main=NS(num_actual_tokens=4, block_table=pages[0], slot_mapping=torch.arange(40, 44)),
+                    raw=NS(num_actual_tokens=4, block_table=pages[1], logical_positions=torch.arange(4)),
+                    groups=NS(block_table=pages[2]))
+        forward = Mock(return_value=(torch.zeros(4, 16), torch.ones(4, 16)))
+        with patch.object(torch, "npu", npu, create=True):
+            graph = DraftGraph(spec, layer, 4)
+            for i in range(3):
+                self.assertIs(graph.run(spec, forward, info, None), forward.return_value)
+                self.assertEqual(graph.graph is None, i < 2)
+                self.assertFalse(hasattr(info["main"], "qsa_310_long_graph_inputs"))
+            captured = forward.call_args.args[1]["main"].qsa_310_long_graph_inputs
+            addresses = [x.data_ptr() for x in captured]
+            new = tuple(t.clone().add_(1) for t in captured)
+            info["main"].qsa_310_long_graph_inputs = new
+            info["main"].block_table = torch.tensor([[6, 8, 1]])
+            graph.run(spec, forward, info, None)
+            self.assertEqual(spec._draft_pages[0].tolist(), [6, 8, 1])
+            self.assertEqual(addresses, [x.data_ptr() for x in captured])
+            for dst, src in zip(captured, new, strict=True):
+                self.assertNotEqual(dst.data_ptr(), src.data_ptr())
+                torch.testing.assert_close(dst, src)
+            self.assertEqual(forward.call_count, 3)
+            self.assertEqual(graph.graph.replay.call_count, 2)
+            info["raw"].num_actual_tokens = 3
+            with self.assertRaisesRegex(RuntimeError, "unpadded"):
+                graph.run(spec, forward, info, None)
+
+
+def argmax_fixture():
+    """Bind the pinned image's argmax code, replacing projection and transport only."""
+    import ast
+    import importlib.util
+    package = Path(importlib.util.find_spec("vllm").origin).parent
+    source = package / "model_executor/layers/logits_processor.py"
+    module = ast.parse(source.read_text())
+    cls = next(c for c in module.body if isinstance(c, ast.ClassDef) and c.name == "LogitsProcessor")
+    module.body = [f for f in cls.body if isinstance(f, ast.FunctionDef)
+                   and f.name in ("_mask_outside_vocab", "get_top_tokens")]
+    scope = {"torch": torch}
+    exec(compile(module, str(source), "exec"), scope)
+    install = helpers("worker/v2/spec_decode/mtp_speculator.py", "_install_local_argmax")["_install_local_argmax"]
+
+    def bind(tp, rank, width, target, gather):
+        start = rank * width
+        head = NS(weight=NS(device=NS(type="npu")), tp_size=tp,
+                  shard_indices=NS(org_vocab_start_index=start,
+                                   num_org_vocab_padding=2 if rank == tp - 1 else 0))
+        proc = NS(org_vocab_size=width * tp - 3, scale=1., soft_cap=None)
+        proc._mask_outside_vocab = scope["_mask_outside_vocab"].__get__(proc)
+        proc.get_top_tokens = scope["get_top_tokens"].__get__(proc)
+        proc._apply_head = lambda layer, x, bias: x.clone()
+        draft_model = NS(lm_head=head, logits_processor=proc)
+        install(draft_model, target, tp)
+
+        scope["tensor_model_parallel_all_gather"] = gather
+        return head, draft_model
+
+    return install, bind
+
+
 class PrecisionTest(unittest.TestCase):
+    def test_local_draft_argmax(self):
+        install, bind = argmax_fixture()
+        target = NS()
+        for tp in (2, 4, 8, 16):
+            width = 248320 // tp
+            # Include a global tie, a local tie, high token IDs and invalid
+            # rows with a higher score than the correct last-shard winner.
+            scores = torch.full((4, width * tp), -5., dtype=torch.float16)
+            scores[0, [3, width]] = 5
+            scores[1, [width + 3, width + 4]] = 4
+            scores[2, -4] = 3
+            scores[:, -3:] = 10
+            expected = scores[:, :-3].argmax(-1)
+            pairs = []
+            for rank, shard in enumerate(scores.split(width, dim=-1)):
+                def gather(pair, dim):
+                    self.assertEqual(pair.dtype, torch.float32)
+                    self.assertEqual(pair.shape, (4, 2))
+                    pairs.append(pair)
+                    return torch.cat(pairs + [pair] * (tp - len(pairs)), dim)
+
+                head, draft_model = bind(tp, rank, width, target, gather)
+                ids = draft_model.get_top_tokens(shard)
+            torch.testing.assert_close(ids, expected)
+            self.assertFalse(hasattr(target, "get_top_tokens"))
+            self.assertFalse(hasattr(head, "get_top_tokens"))
+            with self.assertRaises(ValueError):
+                install(draft_model, draft_model, tp)
+            with self.assertRaises(ValueError):
+                install(draft_model, target, tp + 1)
+            head.weight.device.type = "cpu"
+            with self.assertRaises(RuntimeError):
+                install(draft_model, target, tp)
+
+    def test_second_draft_inputs(self):
+        prepare = helpers("worker/v2/spec_decode/mtp_speculator.py",
+                          "_prepare_second_draft")["_prepare_second_draft"]
+        buf = NS(input_ids=torch.full((6,), -1, dtype=torch.int32),
+                 seq_lens=torch.full((6,), -1, dtype=torch.int32),
+                 query_start_loc=torch.full((7,), -1, dtype=torch.int32))
+        offsets = torch.arange(7, dtype=torch.int32)
+        # Reuse dirty buffers, including a non-contiguous column of draft IDs.
+        for n, advance in ((4, True), (1, True), (3, False), (2, True)):
+            buf.positions = torch.tensor([31, 15, 62, 63, 90, 91])
+            before = buf.positions.clone()
+            sample = torch.arange(6)
+            lens = torch.tensor([32, 17, 64, 64], dtype=torch.int32)
+            rejected = torch.tensor([0, 1, 2, 0], dtype=torch.int32)
+            ids = torch.arange(8).reshape(4, 2)[:n, 0]
+            prepare(buf, ids, lens, rejected, sample, 64, advance, offsets)
+            expected = [min(int(lens[i] - rejected[i]) + advance, 64) for i in range(n)]
+            self.assertEqual(buf.input_ids[:n].tolist(), ids.tolist())
+            self.assertEqual(buf.seq_lens.tolist(), expected + [0] * (6 - n))
+            self.assertEqual(buf.query_start_loc.tolist(), [min(i, n) for i in range(7)])
+            self.assertEqual(sample.tolist(), [i + (i < n) for i in range(6)])
+            if advance:
+                before[:n] = (before[:n] + 1).clamp_max(63)
+            torch.testing.assert_close(buf.positions, before)
+
+    def test_second_draft_slots(self):
+        slots = helpers("worker/v2/spec_decode/mtp_speculator.py",
+                        "_second_draft_slots", "_single_draft_pages")["_second_draft_slots"]
+        # Already gathered in batch order, with two cache layouts and a disabled group.
+        pages = torch.tensor([[9, 3, 6], [7, 2, 8], [5, 1, 4]], dtype=torch.int32)
+        tables = NS(slot_mappings=torch.full((3, 6), 99, dtype=torch.int32),
+                    input_block_tables=[pages, pages.flip(0), pages[:, :1]],
+                    kernel_block_sizes=[8, 16, 1], _slot_mapping_enabled=[True, True, False])
+        result = slots(tables, torch.tensor([7, 2, -1]), torch.tensor([8, 17, -1]), 4, -1, 24)
+        self.assertEqual(result.tolist(), [[24, 65, -1, -1], [88, 33, -1, -1], [-1] * 4])
+        self.assertTrue((tables.slot_mappings[:, 4:] == 99).all())
+        self.assertEqual(slots(tables, torch.tensor([4]), torch.tensor([7]), 2, -1, 8).tolist(),
+                         [[79, -1], [87, -1], [-1, -1]])
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            slots(tables, torch.tensor([1]), torch.tensor([7]), 7, -1, 24)
+
+    def test_second_draft_paged_reference(self):
+        slots = helpers("worker/v2/spec_decode/mtp_speculator.py",
+                        "_second_draft_slots", "_single_draft_pages")["_second_draft_slots"]
+        sizes = [8, 1152, 65536, 65536, 128, 128]
+        enabled = [False, True, True, True, True, True]
+        lengths = [1, 8, 1151, 1152, 1153, 32768, 65535, 65536]
+        pos = torch.tensor(lengths) - 1
+        req = torch.tensor([4, 3, 5, 6, 1, 2, 0, 7])
+        tables = NS(slot_mappings=torch.full((len(sizes), 12), 99, dtype=torch.int32),
+                    input_block_tables=[], kernel_block_sizes=sizes, _slot_mapping_enabled=enabled)
+        expected = torch.full((len(sizes), 10), -1, dtype=torch.int32)
+        for group, size in enumerate(sizes):
+            width = (65536 + size - 1) // size
+            src = torch.arange(8 * width, dtype=torch.int32).view(8, width).flip(1) + group
+            tables.input_block_tables.append(src[req])
+            if enabled[group]:
+                for row, (r, p) in enumerate(zip(req.tolist(), pos.tolist())):
+                    expected[group, row] = int(src[r, p // size]) * size + p % size
+        torch.testing.assert_close(slots(tables, req, pos, 10, -1, 65536), expected)
+
+    def test_second_draft_slot_refresh(self):
+        ns = helpers("worker/v2/spec_decode/mtp_speculator.py",
+                     "_second_draft_slots", "_single_draft_pages")
+        pages = [torch.tensor([[0]], dtype=torch.int32), torch.tensor([[6, 2, 5]], dtype=torch.int32),
+                 torch.tensor([[3]], dtype=torch.int32)]
+        tables = NS(slot_mappings=torch.full((3, 3), 77, dtype=torch.int32),
+                    input_block_tables=pages, kernel_block_sizes=[1, 8, 24],
+                    _slot_mapping_enabled=[False, True, True], _table_version=1,
+                    _gather_cache_result=tuple(pages))
+
+        def lookup(pos, req=3):
+            return ns["_second_draft_slots"](
+                tables, torch.tensor([req]), torch.tensor([pos]), 1, -1, 24).flatten().tolist()
+
+        self.assertEqual(lookup(7), [-1, 55, 79])
+        previous = tables._qwen4_draft_pages
+        self.assertEqual(lookup(8), [-1, 16, 80])
+        self.assertIs(previous, tables._qwen4_draft_pages)
+        self.assertEqual(lookup(-1, -1), [-1, -1, -1])
+        pages[1][0, 1] = 4
+        tables._gather_cache_result = tuple(pages)
+        self.assertEqual(lookup(8, 0), [-1, 32, 80])
+        pages[2].zero_()
+        tables._table_version += 1
+        self.assertEqual(lookup(23), [-1, 47, 23])
+        tables.kernel_block_sizes[-1] = 16
+        tables._table_version += 1
+        self.assertIsNone(ns["_single_draft_pages"](tables, 24))
+
+    def test_router_rounding(self):
+        f = helpers("fused_moe/grouped_topk_router.py", "_p96_rounded", "_qwen4_top8")
+        rng = torch.Generator().manual_seed(96)
+        for n in (3, 255, 256, 1023, 1024, 3863, 4096):
+            x = torch.randn(n, 256, generator=rng).half()
+            x[0].zero_()
+            weights, ids = x.float().softmax(-1).half().topk(8, dim=-1)
+            got = f["_qwen4_top8"](x, k=8) if n <= 1024 else f["_p96_rounded"](x)
+            self.assertTrue(torch.equal(got[0], weights))
+            self.assertTrue(torch.equal(got[1], ids.int()))
+
+    def test_mtp_router_capture_only(self):
+        from unittest.mock import Mock
+
+        f = helpers("fused_moe/grouped_topk_router.py", "_p96_rounded", "_qwen4_top8")
+        route = f["_qwen4_top8"]
+        def native(logits, *, k):
+            w, ids = logits.float().softmax(-1).half().topk(k, dim=-1)
+            return w, ids.int(), None
+
+        op = Mock(side_effect=native)
+        f["torch_npu"] = NS(npu_moe_gating_top_k_softmax=op)
+        x = torch.randn(9, 256).half()
+        x[0].zero_()
+        with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: True), create=True):
+            for width in range(3, 9):
+                op.reset_mock()
+                ref = route(x[:width], k=8)
+                route(x[:width + 1], k=8, verify_width=width)
+                op.assert_not_called()
+                got = route(x[:width], k=8, verify_width=width)
+                self.assertEqual([c.args[0].shape for c in op.call_args_list], [(1, 256)] * width)
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(ref[:2], got[:2])))
+            op.reset_mock()
+            route(x[:2], k=8, verify_width=3)
+            self.assertEqual([c.args[0].shape[0] for c in op.call_args_list], [1, 1])
+        with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: False), create=True):
+            op.reset_mock()
+            for width in range(3, 9):
+                route(x[:width], k=8, verify_width=width)
+            op.assert_not_called()
+
+    def test_moe_prefill_guard(self):
+        from unittest.mock import Mock
+
+        scope = helpers("quantization/methods/w8a8_dynamic.py", "_project")
+        scope["torch_npu"] = native = Mock()
+        project = scope["_project"]
+        model = "vllm_ascend._310p.models.qwen4_exp"
+        args = dict(x=torch.empty(30720, 256, device="meta", dtype=torch.float16),
+                    quantized_weight=torch.empty(0), weight_scale=None, group_list=None, quant_mode="pertoken")
+        with patch.dict(sys.modules, {model: NS(prefill=prefill)}):
+            project(**args)
+            with patch.dict(os.environ, QWEN4_PREFILL="p96"), prefill.target_scope():
+                project(**args)
+            with patch.dict(os.environ, QWEN4_PREFILL="p101"), prefill.target_scope():
+                project(**dict(args, x=torch.empty(2, 2048)))
+                with self.assertRaises(ValueError):
+                    project(**args)
+            self.assertEqual(native.npu_quant_grouped_matmul_dequant.call_count, 3)
+            medium = dict(args, x=torch.empty(96, 2048, device="meta", dtype=torch.float16))
+            project(**medium)
+            self.assertEqual(native.npu_quant_grouped_matmul_dequant.call_count, 4)
+
+    @staticmethod
+    def gdn_inputs(n, heads):
+        keys = torch.zeros(1, n, heads // 2, 128, dtype=torch.float16)
+        values = torch.arange(n, dtype=torch.float16).view(1, n, 1, 1).expand(1, n, heads, 128)
+        gates = torch.zeros(1, n, heads)
+        initial = torch.arange(heads, dtype=torch.float16).view(1, heads, 1, 1).expand(1, heads, 128, 128).clone()
+        return dict(q=keys, k=keys, v=values, g=gates, beta=gates.half(), initial_state=initial,
+                    cu_seqlens=torch.tensor([0, n], dtype=torch.int32), head_first=False,
+                    output_final_state=True, use_qk_l2norm_in_kernel=True)
+
+    def test_gdn_in_place_forward_patch(self):
+        class Backend:
+            def _forward_core(self):
+                pass
+
+        class Patched:
+            _forward_core = Backend._forward_core
+
+        class Other:
+            def _forward_core(self):
+                pass
+
+        scope = helpers("models/qwen4_exp/model_state.py", "_uses_310p_gdn")
+        match = scope["_uses_310p_gdn"]
+        for tuned in (False, True):
+            scope.update(AscendGatedDeltaNetAttention310=Backend, OPTIMIZED=tuned)
+            self.assertTrue(match(Backend()))
+            self.assertEqual(match(Patched()), not tuned)
+            self.assertFalse(match(Other()))
+            self.assertFalse(match(object()))
+
+    def test_gdn_short_verify(self):
+        pack = helpers("attention/gdn_310.py", "_pack_short_verify")["_pack_short_verify"]
+        for width in range(3, 9):
+            for lengths in ([2], [width, 2, width - 1]):
+                count = len(lengths)
+                table = torch.arange(count * (width + 2), dtype=torch.int32).view(count, -1)
+                # Simulate noncontiguous, nonmonotone physical pages and
+                # separate per-layer strides in a shared cache.
+                table = table.flip(1)[:, 1:-1]
+                storage = torch.arange(table.numel() * 8 + 64).view(-1, 2, 2, 2)
+                state = storage[:, 1]
+                before = storage.clone()
+                counts = [width] if count == 1 else [1, width, width - 1]
+                accepted = torch.tensor(counts, dtype=torch.int32)
+                cu = torch.tensor([0, *lengths]).cumsum(0, dtype=torch.int32)
+                packed, normalized = pack(state, table, accepted, cu, sum(lengths))
+                self.assertEqual(packed.tolist(), [x for row, n in zip(table.tolist(), lengths) for x in row[:n]])
+                self.assertEqual(normalized.tolist(), [1] * count)
+                self.assertEqual(accepted.tolist(), counts)
+                for row, k in zip(table, counts):
+                    before[row[0], 1] = before[row[k - 1], 1].clone()
+                torch.testing.assert_close(storage, before)
+
+    def test_gdn_tail(self):
+        run = helpers("attention/gdn_310.py", "_bounded_prefill")["_bounded_prefill"]
+
+        def chunk(**part):
+            length = part["v"].size(1)
+            chunks.append(length)
+            self.assertEqual(part["cu_seqlens"].tolist(), [0, length])
+            return part["v"], part["initial_state"] + length
+
+        def step(q, k, v, g, beta, state, cu_seqlens, ssm_state_indices, **kwargs):
+            self.assertEqual(tuple(state.shape), (3, heads, 128, 128))
+            self.assertEqual(ssm_state_indices.item(), 1)
+            self.assertEqual(cu_seqlens.tolist(), [0, 1])
+            self.assertEqual(v.shape, (1, 1, heads, 128))
+            self.assertEqual(k.shape, (1, 1, heads // 2, 128))
+            steps.append(int(v[0, 0, 0, 0]))
+            state[1].add_(1)
+            return v
+
+        for tp in (2, 4, 8, 16):
+            heads = 32 // tp
+            for n in (1, 63, 64, 65, 127, 128, 129, 255, 256):
+                with self.subTest(tp=tp, n=n):
+                    chunks, steps = [], []
+                    args = self.gdn_inputs(n, heads)
+                    before = args["initial_state"].clone()
+                    with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: False), create=True):
+                        y, state = run(chunk, step, **args)
+                    body = n // 64 * 64
+                    self.assertEqual(chunks, [body] if body else [])
+                    self.assertEqual(steps, list(range(body, n)))
+                    torch.testing.assert_close(y, args["v"], atol=0, rtol=0)
+                    torch.testing.assert_close(state, before + n, atol=0, rtol=0)
+                    self.assertTrue(torch.equal(args["initial_state"], before))
+
+    def test_generic_state_pages(self):
+        """Physical block IDs can exceed the live sequence count by a wide margin."""
+        from math import prod
+
+        class State:
+            pass
+
+        scope = helpers("worker/v2/model_runner.py", "_allocate_kv_cache_tensors")
+        scope.update(OPTIMIZED=False, AttentionSpec=type("Attention", (), {}), MambaSpec=State,
+                     get_group_layer_layouts=lambda group: group.layouts,
+                     get_kv_cache_tensor_layers=lambda tensor: tensor,
+                     get_dtype_size=lambda dtype: dtype.itemsize)
+        for tp in (2, 4, 8, 16):
+            for speculative in (0, 1, 2):
+                with self.subTest(tp=tp, speculative=speculative):
+                    state = State()
+                    state.shapes = ((3 + speculative, 8192 // tp), (32 // tp, 128, 128))
+                    state.dtypes = (torch.float16, torch.float16)
+                    state.page_size_bytes = sum(prod(shape) * 2 for shape in state.shapes)
+                    group = NS(layer_names=["gdn"], layouts={"gdn": state})
+                    config = NS(num_blocks=72, kv_cache_groups=[group], kv_cache_tensors=[["gdn"]])
+                    runner = NS(device="cpu", cache_config=NS(), attn_groups=[], max_num_reqs=4,
+                                vllm_config=NS(parallel_config=NS(tensor_parallel_size=tp)))
+                    conv, ssm = scope["_allocate_kv_cache_tensors"](runner, config, {})["gdn"]
+                    for value, tensor in enumerate((conv, ssm), 1):
+                        self.assertEqual(tensor.shape, (72, *state.shapes[value - 1]))
+                        tensor[71].fill_(value)
+                        tensor[32].fill_(-value)
+                    for value, tensor in enumerate((conv, ssm), 1):
+                        self.assertTrue(torch.all(tensor[71] == value))
+                        self.assertTrue(torch.all(tensor[32] == -value))
+                        self.assertFalse(tensor[:32].any())
+
     def test_mtp_block_reuse(self):
         f = helpers("kv_block_zeroer.py", "init_meta", "zero_block_ids")
         f["FullAttentionSpec"] = spec_type = type("Spec", (), {"block_size": 16})
@@ -180,7 +839,7 @@ class PrecisionTest(unittest.TestCase):
         cls.bases = []
         methods = {"_make_layer_multipliers", "_make_vocab_layout", "_is_prime_64", "_nth_prime_after", "_splitmix64"}
         cls.body = [f for f in cls.body if isinstance(f, ast.Assign)
-                    or (isinstance(f, (ast.FunctionDef, ast.ClassDef)) and f.name in methods)]
+                    or (isinstance(f, ast.FunctionDef) and f.name in methods)]
         module.body = [cls]
         scope = {}
         exec(compile(module, str(path), "exec"), scope)
@@ -229,113 +888,77 @@ class PrecisionTest(unittest.TestCase):
                           tokens[split - 2:split].reshape(1, 2), *params, eos, 8)
             torch.testing.assert_close(tail, actual[split:end], rtol=0, atol=0)
 
-    def test_router_rounding(self):
-        f = helpers("fused_moe/grouped_topk_router.py", "_p96_rounded", "_qwen4_top8")
-        rng = torch.Generator().manual_seed(96)
-        for n in (3, 255, 256, 1023, 1024, 3863, 4096):
-            x = torch.randn(n, 256, generator=rng).half()
-            x[0].zero_()
-            weights, ids = x.float().softmax(-1).half().topk(8, dim=-1)
-            got = f["_qwen4_top8"](x, k=8) if n <= 1024 else f["_p96_rounded"](x)
-            self.assertTrue(torch.equal(got[0], weights))
-            self.assertTrue(torch.equal(got[1], ids.int()))
-
-    def test_moe_prefill_guard(self):
+    def test_ple_verify_dot(self):
         from unittest.mock import Mock
 
-        scope = helpers("quantization/methods/w8a8_dynamic.py", "_project")
-        scope["torch_npu"] = native = Mock()
-        project = scope["_project"]
-        model = "vllm_ascend._310p.models.qwen4_exp"
-        args = dict(x=torch.empty(30720, 256, device="meta", dtype=torch.float16),
-                    quantized_weight=torch.empty(0), weight_scale=None, group_list=None, quant_mode="pertoken")
-        with patch.dict(sys.modules, {model: NS(prefill=prefill)}):
-            project(**args)
-            with patch.dict(os.environ, QWEN4_PREFILL="p96"), prefill.target_scope():
-                project(**args)
-            with patch.dict(os.environ, QWEN4_PREFILL="p101"), prefill.target_scope():
-                project(**dict(args, x=torch.empty(2, 2048)))
-                with self.assertRaises(ValueError):
-                    project(**args)
-            self.assertEqual(native.npu_quant_grouped_matmul_dequant.call_count, 3)
+        env = helpers("models/qwen4_exp/ple.py", "_stable_ple_sum", "_ple_sum_splits")
+        env.update(MAX_VERIFY_WIDTH=8, batch_splits=Mock(side_effect=AssertionError))
+        reduce = env["_stable_ple_sum"]
+        plan = env["_ple_sum_splits"]
+        # The one-row and whole-batch reductions agree on CPU. Inspect
+        # the actual kernel input sizes as well as the result and row order.
+        g = torch.Generator().manual_seed(3058)
+        x = torch.randn(1044, 4, 2048, generator=g, dtype=torch.float16)
+        original = torch.Tensor.sum
+        seen = []
 
-    @staticmethod
-    def gdn_inputs(n, heads):
-        keys = torch.zeros(1, n, heads // 2, 128, dtype=torch.float16)
-        values = torch.arange(n, dtype=torch.float16).view(1, n, 1, 1).expand(1, n, heads, 128)
-        gates = torch.zeros(1, n, heads)
-        initial = torch.arange(heads, dtype=torch.float16).view(1, heads, 1, 1).expand(1, heads, 128, 128).clone()
-        return dict(q=keys, k=keys, v=values, g=gates, beta=gates.half(), initial_state=initial,
-                    cu_seqlens=torch.tensor([0, n], dtype=torch.int32), head_first=False,
-                    output_final_state=True, use_qk_l2norm_in_kernel=True)
+        def record(t, *args, **kwargs):
+            seen.append((t.shape[0], t.dtype))
+            return original(t, *args, **kwargs)
 
-    def test_gdn_tail(self):
-        run = helpers("attention/gdn_310.py", "_bounded_prefill")["_bounded_prefill"]
+        def check(rows, sizes):
+            seen.clear()
+            with patch.object(torch.Tensor, "sum", record):
+                actual = reduce(x[:rows])
+            self.assertEqual(seen, [(n, torch.float32) for n in sizes])
+            torch.testing.assert_close(actual, x[:rows].float().sum(dim=-1), atol=0, rtol=0)
 
-        def chunk(**part):
-            length = part["v"].size(1)
-            chunks.append(length)
-            self.assertEqual(part["cu_seqlens"].tolist(), [0, length])
-            return part["v"], part["initial_state"] + length
+        for n in range(1, 9):
+            check(n, [2] * (n // 2) + [1] * (n % 2))
+        self.assertEqual(plan([100]), ())
+        self.assertEqual(plan([0, 7]), ())
+        self.assertEqual(plan([4, -1]), ())
+        for lengths, sizes in (
+            ([3, 1, 1024, 8], [2, 1, 1, 1024, 2, 2, 2, 2]),
+            ([8] * 4, [2] * 16),
+            ([3, 52, 48], [2, 1, 52, 48]),
+        ):
+            self.assertEqual(plan(lengths), tuple(sizes))
+            env["batch_splits"] = lambda field: plan(lengths)
+            check(sum(lengths), sizes)
+        env["batch_splits"] = lambda field: (1, 8)
+        check(10, [10])  # mismatched or padded metadata
+        env["batch_splits"] = lambda field: ()
+        check(1024, [1024])
 
-        def step(q, k, v, g, beta, state, cu_seqlens, ssm_state_indices, **kwargs):
-            self.assertEqual(tuple(state.shape), (3, heads, 128, 128))
-            self.assertEqual(ssm_state_indices.item(), 1)
-            self.assertEqual(cu_seqlens.tolist(), [0, 1])
-            self.assertEqual(v.shape, (1, 1, heads, 128))
-            self.assertEqual(k.shape, (1, 1, heads // 2, 128))
-            steps.append(int(v[0, 0, 0, 0]))
-            state[1].add_(1)
-            return v
-
-        for tp in (2, 4, 8, 16):
-            heads = 32 // tp
-            for n in (1, 63, 64, 65, 127, 128, 129, 255, 256):
-                with self.subTest(tp=tp, n=n):
-                    chunks, steps = [], []
-                    args = self.gdn_inputs(n, heads)
-                    before = args["initial_state"].clone()
-                    with patch.object(torch, "npu", NS(is_current_stream_capturing=lambda: False), create=True):
-                        y, state = run(chunk, step, **args)
-                    body = n // 64 * 64
-                    self.assertEqual(chunks, [body] if body else [])
-                    self.assertEqual(steps, list(range(body, n)))
-                    torch.testing.assert_close(y, args["v"], atol=0, rtol=0)
-                    torch.testing.assert_close(state, before + n, atol=0, rtol=0)
-                    self.assertTrue(torch.equal(args["initial_state"], before))
-
-    def test_generic_state_pages(self):
-        """Physical block IDs can exceed the live sequence count by a wide margin."""
-        from math import prod
-
-        class State:
-            pass
-
-        scope = helpers("worker/v2/model_runner.py", "_allocate_kv_cache_tensors")
-        scope.update(OPTIMIZED=False, AttentionSpec=type("Attention", (), {}), MambaSpec=State,
-                     get_group_layer_layouts=lambda group: group.layouts,
-                     get_kv_cache_tensor_layers=lambda tensor: tensor,
-                     get_dtype_size=lambda dtype: dtype.itemsize)
-        for tp in (2, 4, 8, 16):
-            for speculative in (0, 1):
-                with self.subTest(tp=tp, speculative=speculative):
-                    state = State()
-                    state.shapes = ((3 + speculative, 8192 // tp), (32 // tp, 128, 128))
-                    state.dtypes = (torch.float16, torch.float16)
-                    state.page_size_bytes = sum(prod(shape) * 2 for shape in state.shapes)
-                    group = NS(layer_names=["gdn"], layouts={"gdn": state})
-                    config = NS(num_blocks=72, kv_cache_groups=[group], kv_cache_tensors=[["gdn"]])
-                    runner = NS(device="cpu", cache_config=NS(), attn_groups=[], max_num_reqs=4,
-                                vllm_config=NS(parallel_config=NS(tensor_parallel_size=tp)))
-                    conv, ssm = scope["_allocate_kv_cache_tensors"](runner, config, {})["gdn"]
-                    for value, tensor in enumerate((conv, ssm), 1):
-                        self.assertEqual(tensor.shape, (72, *state.shapes[value - 1]))
-                        tensor[71].fill_(value)
-                        tensor[32].fill_(-value)
-                    for value, tensor in enumerate((conv, ssm), 1):
-                        self.assertTrue(torch.all(tensor[71] == value))
-                        self.assertTrue(torch.all(tensor[32] == -value))
-                        self.assertFalse(tensor[:32].any())
+    def test_ple_verify_rollback(self):
+        decode = helpers("models/qwen4_exp/ple.py", "ple_graph_decode")["ple_graph_decode"]
+        # Qwen4 uses four taps spaced three tokens apart. Include ordinary
+        # decode, every accepted prefix and a reused slot with stale values.
+        weights = torch.tensor([[1., 2., 3., 4.], [-2., 0., 1., 2.]])
+        for dilation in (1, 3):
+            size = (weights.shape[1] - 1) * dilation
+            for width in range(1, 9):
+                for keep in range(1, width + 1):
+                    with self.subTest(dilation=dilation, width=width, keep=keep):
+                        state = torch.full((2, size + width - 1, 2), 77.)
+                        history = torch.zeros(size, 2)
+                        for step in (0, 1):
+                            x = torch.arange(width * 2).reshape(-1, 2).float() + step * 20
+                            if not step:
+                                x[keep:] = 99.
+                            result = torch.ones_like(x)
+                            meta = (torch.tensor([1]), torch.tensor([bool(step)]),
+                                    torch.tensor([keep - 1 if step else 0]))
+                            decode(x, result, -torch.ones_like(x), state, weights, dilation, meta)
+                            seq = torch.cat((history, x))
+                            expected = torch.stack([
+                                (seq[i:i + size + 1:dilation].T * weights).sum(-1) for i in range(width)
+                            ])
+                            torch.testing.assert_close(result, (1 + torch.nn.functional.silu(expected)) - 1)
+                            torch.testing.assert_close(state[1], seq[1:])
+                            self.assertTrue((state[0] == 77).all())
+                            history = seq[keep:keep + size].clone()
 
     def test_gdn_sharded_wy(self):
         """Compare full chunks in the actual pre-kernel layout, including TP8 K2/V4."""
@@ -438,6 +1061,99 @@ class PrecisionTest(unittest.TestCase):
 
 
 class QSATest(unittest.TestCase):
+    def test_device_request_mapping(self):
+        mapping = helpers("models/qwen4_exp/patch_metadata.py", "_device_mapping")["_device_mapping"]
+        for count in (0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 64, 257):
+            lengths = [0 if i % 4 == 3 else (i * 197 + 3) % 23 for i in range(count)]
+            if count > 2:
+                lengths[:2] = [0, 0]
+            n = sum(lengths)
+            starts = torch.tensor([0] + lengths, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+            expected = torch.searchsorted(starts[1:], torch.arange(n, dtype=torch.int32), right=True)
+            out = torch.full((n + 6,), -1, dtype=torch.int32)
+            with patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected host read")):
+                result = mapping(starts, out, n, n + 4)
+            self.assertEqual(result.data_ptr(), out.data_ptr())
+            self.assertTrue(torch.equal(expected, result[:n]))
+            self.assertTrue((result[n:] == 0).all() and (out[n + 4:] == -1).all())
+        with self.assertRaises(ValueError):
+            mapping(starts, out, 5, 4)
+
+    def test_device_metadata_checks_the_current_batch(self):
+        from qwen4_exp.qsa_fallback import scheduled_ranges
+
+        batch = NS(pcp=None, num_reqs=2, num_reqs_after_padding=2, num_tokens=7, num_tokens_after_padding=7,
+                   query_start_loc_np=[0, 3, 7], num_computed_tokens_np=[4096, 0],
+                   num_scheduled_tokens=[3, 4], seq_lens_np=[4099, 4])
+        ranges = scheduled_ranges(batch)
+        batch.query_start_loc_np[:] = [0, 1, 7]
+        self.assertIsNone(scheduled_ranges(batch))
+        self.assertEqual([list(r[first:stop]) for first, stop, r in ranges], [[4096, 4097, 4098], [0, 1, 2, 3]])
+        batch.query_start_loc_np[:] = [0, 3, 7]
+        for field, value in (("num_tokens_after_padding", 8), ("num_reqs_after_padding", 3),
+                             ("num_admitted_draft_tokens", object()),
+                             ("pcp", object()), ("seq_lens_np", [4098, 4]), ("is_dummy", True)):
+            self.assertIsNone(scheduled_ranges(NS(**{**vars(batch), field: value})))
+
+    def test_target_write_indices_expire_before_draft_and_next_step(self):
+        from qwen4_exp import qsa_fallback as qsa
+
+        pos = torch.arange(5)
+        batch = NS(num_reqs=1, num_reqs_after_padding=1, num_tokens=5, num_tokens_after_padding=5,
+                   query_start_loc_np=[0, 5], num_computed_tokens_np=[0],
+                   num_scheduled_tokens=[5], seq_lens_np=[5], pcp=None)
+        main = NS(block_table=torch.tensor([[1]]), slot_mapping=8 + pos)
+        side = NS(num_actual_tokens=5, logical_positions=pos, query_start_loc=torch.tensor([0, 5]),
+                  block_table=torch.tensor([[1]]), slot_mapping=4 + pos % 4)
+        compressed = NS(block_table=torch.tensor([[1]]))
+        layers = [NS(layer_name=name, is_mtp_qsa=draft,
+                     indexer=NS(raw_key_cache=NS(prefix=name + ".raw")))
+                  for name, draft in (("a", False), ("b", False), ("mtp.test", False), ("draft", True))]
+        metadata = {layer.layer_name: main for layer in layers}
+
+        def run(layer, page, value):
+            x = torch.full((5, 1, 8), value)
+            indexer = layer.indexer
+            raw = indexer.raw_key_cache
+            raw.key_cache = torch.zeros(3, 4, 1, 8)
+            raw.rope_position_cache = None
+            groups = torch.zeros(3, 2, 1, 8)
+            indexer.compressed_key_cache = NS(kv_cache=groups)
+            indexer.compress_ratio, indexer.index_head_dim = 4, 8
+            indexer.project_qk = lambda h, p: (h, h)
+            indexer.normalize_compressed_keys = lambda h, p: h
+            cache = torch.zeros(2, 3, 8, 1, 8)
+            y = torch.empty_like(x)
+            qsa.sparse_paged_qsa(indexer, x, pos, x, x, x, cache.unbind(), y,
+                                 main, side, compressed, 8**-0.5, 8)
+            torch.testing.assert_close(y, x)
+            self.assertTrue((cache[:, page, :5] == value).all())
+            self.assertTrue((groups[page, 0] == value).all())
+            self.assertTrue((raw.key_cache[page] == value).all())
+            for storage in (cache[0], cache[1], groups, raw.key_cache):
+                self.assertFalse(storage[0].any() or storage[3 - page].any())
+
+        with patch.object(qsa, "_live_slots", wraps=qsa._live_slots) as lookup:
+            qsa.bind_target_step(batch, metadata, layers)
+            run(layers[0], 1, 1.)
+            run(layers[1], 1, 2.)
+            self.assertEqual(lookup.call_count, 3)
+            # Same tensor objects and shapes, different pages after rollback.
+            main.block_table.fill_(2)
+            side.block_table.fill_(2)
+            compressed.block_table.fill_(2)
+            main.slot_mapping.add_(8)
+            side.slot_mapping.add_(4)
+            run(layers[2], 2, 3.)
+            run(layers[3], 2, 4.)
+            self.assertEqual(lookup.call_count, 9)
+            qsa.bind_target_step(batch, metadata, layers)
+            run(layers[0], 2, 5.)
+            self.assertEqual(lookup.call_count, 12)
+            batch.is_dummy = True
+            qsa.bind_target_step(batch, metadata, layers)
+            self.assertIsNone(main.qsa_310_step)
+
     def test_scope_and_dispatch(self):
         mode = prefill.tile_mode
         with patch.dict(os.environ, QWEN4_PREFILL="p96"):
@@ -690,7 +1406,8 @@ class QSATest(unittest.TestCase):
                 with self.subTest(last=last, ties=ties):
                     actual = qsa_generic._select(q, keys, pos, pos.tolist(), torch.arange(group_count),
                                                  torch.arange(4), 2048)
-                    ref = [qsa_fallback._selected_tokens(q[i:i+8], groups, table, pos[i:i+8], 4, 2048)
+                    ref = [qsa_fallback._selected_tokens(q[i:i+8], groups, table, pos[i:i+8], 4, 2048,
+                                                        last_pos=int(pos[i:i+8][-1]))
                            for i in range(0, rows, 8)]
                     for got, want in zip(actual, zip(*ref)):
                         self.assertTrue(torch.equal(got, torch.cat(want)))
@@ -756,8 +1473,116 @@ class QSATest(unittest.TestCase):
     def test_generic_graph_rejection(self):
         from qwen4_exp import qsa_fallback
         for tp in (2, 4, 8, 16):
-            with self.subTest(tp=tp):
-                self._paged_chunk_equivalence(qsa_fallback, 16 // tp, replay=True)
+            for batch in (False, True):
+                with self.subTest(tp=tp, batch=batch), patch.object(qsa_fallback, "_BATCH_VERIFY", batch):
+                    self._paged_chunk_equivalence(qsa_fallback, 16 // tp, replay=True)
+
+    def test_stable_short_softmax(self):
+        from qwen4_exp import qsa
+
+        # Scoring sees real columns only. Check that extra KV rows cannot
+        # participate in the dense softmax or change the returned shape.
+        torch.manual_seed(67)
+        for width, replay in ((1, 2048), (57, 2051), (2048, 2051), (2051, 2051), (57, 0)):
+            with self.subTest(width=width, replay=replay):
+                x = torch.randn(2, 3, 2, width)
+                if width > 1:
+                    x[..., -1] = -torch.inf
+                padded = x.new_full((*x.shape[:-1], max(width, replay)), -torch.inf)
+                padded[..., :width] = x
+                expected = padded.softmax(-1)[..., :width]
+                actual = qsa._attention_softmax(x, replay)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                torch.testing.assert_close(actual.sum(-1), torch.ones_like(actual[..., 0]))
+
+    def test_stable_qsa_order(self):
+        from qwen4_exp import qsa_fallback as qsa
+
+        for first in (0, 54, 2045, 2048, 2050, 2052, 8179):
+            pos = torch.arange(first, first + 8)[:, None]
+            visible = (pos + 1) // 4
+            cols = torch.arange(512)
+            best = torch.where(visible <= 512, cols, cols.flip(0))
+            full = (best[..., None] * 4 + torch.arange(4)).flatten(1)
+            tail = visible * 4 + torch.arange(3)
+            selected = torch.cat((full, tail), 1)
+            mask = torch.cat(((best < visible).repeat_interleave(4, 1), tail <= pos), 1)
+            with patch.object(qsa, "STABLE_BATCH", False):
+                self.assertIs(qsa._ordered_mask(mask, pos, visible, 512), mask)
+            with patch.object(qsa, "STABLE_BATCH", True):
+                updated = qsa._ordered_mask(mask, pos, visible, 512)
+                for row, p in enumerate(pos.flatten().tolist()):
+                    single = qsa._ordered_mask(mask[row], pos[row], visible[row], 512)
+                    torch.testing.assert_close(single, updated[row])
+                    before = selected[row, mask[row]]
+                    after = selected[row, single]
+                    torch.testing.assert_close(before, after)
+                    if (p + 1) // 4 <= 512:
+                        torch.testing.assert_close(after, torch.arange(p + 1))
+                        torch.testing.assert_close(single, torch.arange(2051) <= p)
+                    else:
+                        torch.testing.assert_close(single, mask[row])
+
+    def test_mtp_batch_matches_serial(self):
+        from qwen4_exp import qsa_fallback as qsa
+
+        torch.manual_seed(410)
+        dim = 8
+        for start in (0, 2045, 2046, 2047, 2048, 2051, 2054):
+            # Include the rounded-up 16-row ring on 640/256-token pages
+            # when a 12-row ring would not divide the manager page.
+            for width, ring in ((w, r) for w in range(2, 9) for r in (w + 3, ((w + 6) // 4) * 4, 16)):
+                pos = torch.arange(start, start + width)
+                rows = torch.arange(2064).reshape(-1, 8).flip(0).flatten()
+                groups = torch.arange(516).reshape(-1, 4).flip(0).flatten()
+                # Incomplete groups must not claim the next page.
+                groups = groups[torch.arange(516).clamp_max(max(0, (start + width) // 4 - 1))]
+                inputs = (pos, torch.tensor([1]), rows[pos], rows, groups)
+                x = torch.randn(width, 1, dim)
+                iq = torch.randn(width, 4, dim)
+                q = torch.randn(width, 2, dim)
+                k, v = torch.randn(2, width, 1, dim)
+                pages = torch.randn(2, 258, 8, 1, dim)
+                raw = torch.randn(2, 1, ring, dim)
+                rope = torch.randint(0, 64, (2, 1, ring, 3))
+                compressed = torch.randn(129, 4, 1, dim)
+                if ring == width + 3:
+                    # Force tied scores and exercise one-dimensional positions.
+                    iq.zero_()
+                    coords = pos
+                else:
+                    coords = torch.stack((pos, pos + 2, pos + 3))
+
+                def replay(batch):
+                    index = NS(key_cache=raw.clone(), rope_position_cache=rope.clone())
+                    keys = NS(kv_cache=compressed.clone())
+                    idx = NS(compress_ratio=4, raw_key_cache=index, compressed_key_cache=keys,
+                             project_qk=lambda h, p: (iq, h),
+                             normalize_compressed_keys=lambda h, a: h + a.float().sum().remainder(7))
+                    cache = pages.clone()
+                    out = torch.empty_like(q)
+                    with patch.object(qsa, "_BATCH_VERIFY", batch), \
+                            patch.object(qsa, "_graph_verify", wraps=qsa._graph_verify) as verify:
+                        qsa.graph_sparse_paged_qsa(idx, x, coords, q, k, v, cache.unbind(),
+                                                   out, inputs, dim**-0.5, 2048)
+                    self.assertEqual(verify.call_count, (width + 3) // 4 if batch else 0)
+                    return out, cache, index.key_cache, index.rope_position_cache, keys.kv_cache
+
+                with self.subTest(start=start, width=width, ring=ring):
+                    for a, b in zip(replay(False), replay(True), strict=True):
+                        torch.testing.assert_close(a, b, atol=0, rtol=0)
+
+    def test_mtp_requires_rollback_space(self):
+        from qwen4_exp import qsa_fallback
+        for width, ring in ((w, w + 2) for w in range(2, 9)):
+            pos = torch.arange(width)
+            q = torch.ones(width, 1, 8)
+            raw = NS(key_cache=torch.zeros(1, ring, 1, 8))
+            idx = NS(compress_ratio=4, raw_key_cache=raw)
+            inputs = (pos, torch.tensor([0]), pos, pos, pos)
+            with self.subTest(width=width, ring=ring), self.assertRaisesRegex(ValueError, "raw slots"):
+                qsa_fallback.graph_sparse_paged_qsa(
+                    idx, q, pos, q, q, q, (q, q), q.clone(), inputs, 1.0, 8)
 
     def test_generic_dispatch(self):
         name = "_install_pc_eager_cudagraph_dispatch"
@@ -795,7 +1620,7 @@ class QSATest(unittest.TestCase):
         pages = torch.arange(82).reshape(41, 2).T
         compressed = torch.arange(42).reshape(21, 2).T.flip(1)
 
-        def execute(qsa, schedule):
+        def execute(qsa, schedule, *, planned=False):
             cache = torch.zeros(2, 82, 8, 1, dim).unbind()
             raw = NS(key_cache=torch.zeros(2, 4, 1, dim), rope_position_cache=None)
             groups = NS(kv_cache=torch.zeros(42, 4, 1, dim))
@@ -812,6 +1637,16 @@ class QSATest(unittest.TestCase):
                 main = NS(block_table=pages[order], slot_mapping=pages[who, p//8]*8+p%8)
                 side = NS(num_actual_tokens=len(p), logical_positions=p, query_start_loc=torch.tensor(starts),
                           block_table=torch.tensor(order)[:, None], slot_mapping=who*4+p%4)
+                if planned:
+                    batch = NS(num_reqs=len(parts), num_reqs_after_padding=len(parts), pcp=None,
+                               num_tokens=len(p), num_tokens_after_padding=len(p), query_start_loc_np=starts,
+                               num_computed_tokens_np=[a for _, a, _ in parts],
+                               num_scheduled_tokens=[b-a for _, a, b in parts],
+                               seq_lens_np=[b for _, _, b in parts])
+                    raw.prefix = "target.indexer.raw"
+                    layer = NS(layer_name="target", indexer=idx)
+                    qsa_fallback.bind_target_step(batch, {"target": main}, [layer])
+                    self.assertIsNotNone(main.qsa_310_step)
                 y = torch.empty_like(q[who, p])
                 qsa.sparse_paged_qsa(idx, h[who,p], p, q[who,p], k[who,p], v[who,p], cache, y,
                                      main, side, NS(block_table=compressed[order]), dim**-0.5, 8)
@@ -822,7 +1657,14 @@ class QSATest(unittest.TestCase):
         for qsa in (qsa_fallback, qsa_generic):
             for split in (3, 137):
                 with self.subTest(implementation=qsa.__name__, split=split):
-                    mixed = execute(qsa, [[(0, 0, 319), (1, 0, split)], [(1, split, n), (0, 319, n)]])
+                    schedule = [[(0, 0, 319), (1, 0, split)], [(1, split, n), (0, 319, n)]]
+                    mixed = execute(qsa, schedule)
+                    with patch.object(torch.Tensor, "cpu", side_effect=AssertionError("unexpected host read")), \
+                            patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected scalar read")), \
+                            patch.object(torch.Tensor, "tolist", side_effect=AssertionError("unexpected list read")):
+                        planned = execute(qsa, schedule, planned=True)
+                    for ref, actual in zip(mixed, planned, strict=True):
+                        self.assertTrue(torch.equal(actual, ref))
                     for expected, actual in zip(isolated, mixed):
                         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
@@ -839,7 +1681,7 @@ class QSATest(unittest.TestCase):
                 self.assertEqual(slots[-1].item(), length // 4 - 1)
                 groups = torch.arange(table.numel()*128).float().view(-1, 128, 1, 1)
                 selected, valid = qsa._selected_tokens(torch.ones(1, 1, 1), groups, table,
-                                                       torch.tensor([length-1]), 4, 2048)
+                                                       torch.tensor([length-1]), 4, 2048, last_pos=length-1)
                 self.assertEqual(sorted(selected[valid].tolist()), list(range(length//4*4-2048, length)))
                 # Exercise the replay implementation at the true logical length.
                 # Use one-dimensional heads and identity positions to limit CPU RAM.
@@ -875,10 +1717,13 @@ class QSATest(unittest.TestCase):
             expected.append(weights @ v[indices, 0])
         table = torch.tensor([[3, 1, 4, 0, 2]])
         if replay:
-            # Poison the rejected row, then overwrite it. Cross both ring and page boundaries.
-            for width, reject in ((1, False), (2, False), (2, True)):
+            # Poison rejected rows, then overwrite them across ring and page boundaries.
+            for width, keep in ((w, k) for w in range(1, 9) for k in range(1, w + 1)):
                 cache = torch.zeros(2, 5, 8, 1, dim).unbind(0)
-                raw = NS(key_cache=torch.zeros(1, 4, 1, dim), rope_position_cache=None)
+                # Use the minimum safe capacity so rejection of a second
+                # four-token tile also exercises the raw ring wraparound.
+                ring = width + 3
+                raw = NS(key_cache=torch.zeros(1, ring, 1, dim), rope_position_cache=None)
                 groups = NS(kv_cache=torch.zeros(3, 4, 1, dim))
                 idx = NS(compress_ratio=4, raw_key_cache=raw, compressed_key_cache=groups,
                          project_qk=lambda h, p: (iq[p], h), normalize_compressed_keys=lambda x, p: x)
@@ -893,10 +1738,8 @@ class QSATest(unittest.TestCase):
                     implementation.refresh_rows(compressed, torch.arange(10), torch.tensor([2, 0, 1]), 4, last // 4)
                     inputs = (positions, torch.tensor([0]), rows[positions], rows, compressed)
                     h, keys, values = (x[start:stop].clone() for x in (hidden, k, v))
-                    accepted = stop - start
-                    if reject and accepted == 2:
-                        h[1], keys[1], values[1] = 9, 11, 13
-                        accepted = 1
+                    accepted = min(keep, stop - start)
+                    h[accepted:], keys[accepted:], values[accepted:] = 9, 11, 13
                     out = torch.empty_like(q[start:stop])
                     implementation.graph_sparse_paged_qsa(
                         idx, h, positions, q[start:stop], keys, values, cache, out, inputs, dim**-0.5, budget)

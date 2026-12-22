@@ -15,10 +15,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import os
+
 import torch
 import torch_npu
 
 from vllm_ascend.ops.fused_moe.router.grouped_topk_router import AscendGroupedTopKRouter
+
+
+# Match only the configured graph width. An eager batch of the same
+# shape can contain prefill rows or several requests.
+_VERIFY_WIDTH = 0
+if os.getenv("QWEN4_PATH") == "generic" and os.getenv("QWEN4_MTP_ROUTER") == "rowwise":
+    _VERIFY_WIDTH = 1 + int(os.getenv("QWEN4_MTP_K", "2"))
 
 
 class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
@@ -58,18 +67,22 @@ class AscendGroupedTopKRouter310(AscendGroupedTopKRouter):
             topk_weights = torch.cat([result[0] for result in topk_results], dim=0)
             topk_ids = torch.cat([result[1] for result in topk_results], dim=0)
         else:
-            topk_weights, topk_ids, _ = _qwen4_top8(router_logits, k=self.top_k)
+            topk_weights, topk_ids, _ = _qwen4_top8(router_logits, k=self.top_k, verify_width=_VERIFY_WIDTH)
 
         topk_weights = self._renormalize_topk_weights(topk_weights)
         topk_weights = topk_weights * self.routed_scaling_factor
         return topk_weights, topk_ids.to(torch.int32)
 
 
-def _qwen4_top8(logits, *, k):
+def _qwen4_top8(logits, *, k, verify_width=0):
     # Multi-row prefill showed occasional routing differences on 310P3.
     n = logits.shape[0]
     if k != 8 or logits.ndim != 2 or logits.shape[1] != 256 or logits.dtype != torch.float16 or n <= 1:
         return torch_npu.npu_moe_gating_top_k_softmax(logits, k=k)
+    if (n == verify_width and not torch.compiler.is_compiling()
+            and torch.npu.is_current_stream_capturing()):
+        parts = [torch_npu.npu_moe_gating_top_k_softmax(logits[i:i + 1], k=8) for i in range(n)]
+        return torch.cat([x[0] for x in parts]), torch.cat([x[1] for x in parts]), None
     if n == 2:
         # Keep the two decode rows independent. Only weights and IDs are consumed.
         a, b = [torch_npu.npu_moe_gating_top_k_softmax(logits[i:i+1], k=8) for i in range(2)]

@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified for optional device-side Qwen4 draft preparation and TP-local argmax.
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # mypy: ignore-errors
 
-"""310P MTP speculator: CPU block-table slot mappings + RoPE flag + draft quant.
+"""310P MTP speculator with optional device-side multi-step Qwen4 preparation.
 
 Target path aligns with MRv1 concurrent uniform SpecDecoding FULL (hybrid
 ``prepare_attn`` actual/pad split). Draft-prefill FULL (K=1) uses
 ``AutoRegressiveAclGraphManager310`` with SpecDecoding capture (splitfuse).
-K>1 draft-decode FULL uses per-step graphs: host slot_mapping between steps.
+Qwen4 can replay an independent draft forward for a single generic request.
 """
 
 from __future__ import annotations
@@ -46,13 +47,128 @@ from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
 )
 
 
+def _prepare_second_draft(buffers, draft_ids, target_lens, rejected, sample_positions,
+                          max_len, advance, query_offsets):
+    """One draft token per active request, using only device tensors."""
+    n = draft_ids.shape[0]
+    lengths = target_lens[:n] - rejected[:n]
+    if advance:
+        lengths.add_(1).clamp_max_(max_len)
+        buffers.positions[:n].add_(1).clamp_max_(max_len - 1)
+    sample_positions[:n].add_(1)
+    buffers.input_ids[:n].copy_(draft_ids)
+    buffers.seq_lens[:n].copy_(lengths)
+    buffers.seq_lens[n:].zero_()
+    buffers.query_start_loc[:n + 1].copy_(query_offsets[:n + 1])
+    buffers.query_start_loc[n + 1:].fill_(n)
+
+
+def _single_draft_pages(tables, max_len):
+    """Cache physical-minus-logical offsets for single-request decode."""
+    gathered = getattr(tables, "_gather_cache_result", None)
+    version = getattr(tables, "_table_version", None)
+    if not gathered or version is None:
+        return None
+    # The 310P gather replaces the tuple on request reorder or page changes.
+    # Dummy runs can also clear its storage and bump the version in place.
+    previous = getattr(tables, "_qwen4_draft_pages", None)
+    if previous is not None and previous[0] is gathered and previous[1] == (version, max_len):
+        return previous[2]
+    enabled = tables._slot_mapping_enabled
+    if not any(enabled):
+        return None
+    first = enabled.index(True)
+    sizes = tables.kernel_block_sizes[first:]
+    stride = min(sizes)
+    if not all(enabled[first:]) or any(stride < size < max_len for size in sizes):
+        return None
+    count = (max_len + stride - 1) // stride
+    if any(size == stride and table.shape[1] < count
+           for table, size in zip(gathered[first:], sizes, strict=True)):
+        return None
+    starts = torch.arange(count, device=gathered[first].device, dtype=torch.int32) * stride
+    offsets = []
+    for pages, size in zip(gathered[first:], sizes, strict=True):
+        if size == stride:
+            offsets.append(pages[0, :count] * size - starts)
+        else:
+            offsets.append((pages[0, :1] * size).expand(count))
+    plan = (first, stride, torch.stack(offsets))
+    tables._qwen4_draft_pages = (gathered, (version, max_len), plan)
+    return plan
+
+
+def _second_draft_slots(tables, request_ids, positions, padded, pad_slot, max_len):
+    """Use the target's batch-ordered device pages, never reindex them by request ID."""
+    n = request_ids.shape[0]
+    if not n <= padded <= tables.slot_mappings.shape[1]:
+        raise ValueError("Invalid second draft slot capacity")
+    slots = tables.slot_mappings[:, :padded]
+    slots.fill_(pad_slot)
+    if not n:
+        return slots
+    inactive = request_ids < 0
+    pos = positions[:n].masked_fill(inactive, 0).int()
+    if n == 1 and padded == 1:
+        plan = _single_draft_pages(tables, max_len)
+        if plan is not None:
+            first, stride, offsets = plan
+            values = offsets.index_select(1, (pos // stride).long()) + pos
+            slots[first:].copy_(values.masked_fill_(inactive, pad_slot))
+            return slots
+    # Different cache groups can share a page size, but never a page ID.
+    offsets = {}
+    for dst, pages, size, enabled in zip(
+        slots, tables.input_block_tables, tables.kernel_block_sizes,
+        tables._slot_mapping_enabled, strict=True,
+    ):
+        if not enabled:
+            continue
+        if size >= max_len:
+            # A sequence fits on the first page of each state group.
+            blocks, within = pages[:n, 0], pos
+        else:
+            if size not in offsets:
+                offsets[size] = ((pos // size).long().unsqueeze(1), pos % size)
+            columns, within = offsets[size]
+            blocks = pages[:n].gather(1, columns).squeeze(1)
+        values = blocks * size + within
+        dst[:n].copy_(values.masked_fill_(inactive, pad_slot))
+    return slots
+
+
+def _install_local_argmax(draft, target, tp_size):
+    """Bind the pinned vLLM reduction only on this draft, never on a shared head."""
+    head = draft.lm_head
+    processor = draft.logits_processor
+    if draft is target or tp_size < 2 or head.tp_size != tp_size:
+        raise ValueError("Local draft argmax requires a separate, TP-sharded Qwen4 draft")
+    if head.weight.device.type != "npu" or not callable(getattr(processor, "get_top_tokens", None)):
+        raise RuntimeError("Local draft argmax needs the pinned vLLM logits processor on NPU")
+    # vLLM communicates global IDs as FP32 alongside the winning score.
+    if not 0 < processor.org_vocab_size <= 2**24:
+        raise ValueError("Draft vocabulary IDs must fit exactly in FP32")
+    reported = False
+
+    def get_top_tokens(hidden_states):
+        nonlocal reported
+        # The processor masks padding and respects shard offsets, scaling and
+        # soft-capping. The global TP group exchanges two FP32 values per row.
+        ids = processor.get_top_tokens(head, hidden_states)
+        if not reported:
+            print(f"QWEN4_MTP_LOCAL_ARGMAX TP={tp_size} device={ids.device.type}", flush=True)
+            reported = True
+        return ids
+
+    draft.get_top_tokens = get_top_tokens
+
+
 class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     """Ascend MTP speculator for 310P MRv2 (Triton-free draft loop)."""
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # The target can replay its fixed verify batch independently. Draft
-        # QSA still uses the eager paged reference until its buffers are owned
-        # and refreshed by the draft graph manager.
+        # Qwen4 captures only the model forward with private QSA buffers,
+        # leaving sampling, rejection handling and variable batches eager.
         if "Qwen4ExpMTP" in self.speculative_config.draft_model_config.architectures:
             cudagraph_mode = CUDAGraphMode.NONE
         super().init_cudagraph_manager(cudagraph_mode)
@@ -99,13 +215,44 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         draft_model = load_eagle_model(target_model, self.draft_vllm_config)
         from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
 
-        if OPTIMIZED:
+        spec_config = self.vllm_config.speculative_config
+        if (spec_config is not None and spec_config.use_local_argmax_reduction
+                and "Qwen4ExpMTP" in spec_config.draft_model_config.architectures):
+            if OPTIMIZED or self.use_dcp or spec_config.draft_sample_method != "greedy":
+                raise ValueError("Local Qwen4 argmax requires generic greedy MTP without DCP")
+            _install_local_argmax(draft_model, target_model, self.vllm_config.parallel_config.tensor_parallel_size)
+        elif OPTIMIZED:
             from vllm_ascend._310p.models.qwen4_exp.draft import install
             install(draft_model, target_model)
         else:
             # Keep vLLM's vocabulary sharding and exact draft projection.
             print("QWEN4_GENERIC_MTP native draft logits", flush=True)
-        spec_config = self.vllm_config.speculative_config
+        self._device_second_draft = (
+            not OPTIMIZED
+            and os.getenv("QWEN4_MTP_PREPARE") == "npu"
+            and spec_config is not None and spec_config.num_speculative_tokens > 1
+            and "Qwen4ExpMTP" in spec_config.draft_model_config.architectures
+            and not self.use_dcp
+        )
+        if self._device_second_draft:
+            qsl = self.input_buffers.query_start_loc
+            if qsl.device.type != "npu":
+                raise RuntimeError("Qwen4 second draft requires NPU input buffers")
+            self._draft_offsets = torch.arange(qsl.numel(), device=qsl.device, dtype=qsl.dtype)
+        self._draft_graphs = None
+        self._draft_pages = None
+        self._next_graph = None
+        if not OPTIMIZED and os.getenv("QWEN4_MTP_DRAFT") == "graph":
+            if (spec_config is None or "Qwen4ExpMTP" not in spec_config.draft_model_config.architectures
+                    or self.use_dcp or self.pcp_manager is not None or self.dp_size != 1
+                    or self.vllm_config.model_config.enforce_eager or self.max_model_len <= 2048
+                    or (spec_config.num_speculative_tokens > 1 and not self._device_second_draft)):
+                raise ValueError("Draft graphs require generic Qwen4 graph MTP and device-side draft preparation")
+            layers = tuple(draft_model.model._iter_qsa_attentions())
+            if len(layers) != 1 or layers[0].indexer.compress_ratio != 4:
+                raise ValueError("Qwen4 draft graphs require one QSA layer with compression ratio four")
+            self._draft_layer = layers[0]
+            self._draft_graphs = {}
         draft_hf_config = spec_config.draft_model_config.hf_config if spec_config is not None else None
         self.share_mtp_topk_indices = (
             getattr(draft_hf_config, "index_share_for_mtp_iteration", False)
@@ -172,6 +319,17 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with self._rope_position_flag_310p():
+            if self._next_graph is not None:
+                return self._next_graph.replay_next(self, self._draft_pages)
+            if (self._draft_graphs is not None and not self._eplb_dummy_run
+                    and attn_metadata is not None and num_tokens_across_dp is None and mm_inputs is None
+                    and not torch.npu.is_current_stream_capturing()):
+                from vllm_ascend._310p.models.qwen4_exp.draft_graph import DraftGraph, eligible
+
+                if eligible(self.input_batch, self.num_speculative_steps, num_tokens):
+                    if num_tokens not in self._draft_graphs:
+                        self._draft_graphs[num_tokens] = DraftGraph(self, self._draft_layer, num_tokens)
+                    return self._draft_graphs[num_tokens].run(self, super()._run_model, attn_metadata, slot_mappings)
             if (num_tokens == 4096 and attn_metadata is not None and mm_inputs is None
                     and os.getenv("QWEN4_PREFILL", "p96") in ("p96", "p101") and cudagraph_runtime_mode == CUDAGraphMode.NONE
                     and not torch.npu.is_current_stream_capturing()):
@@ -288,16 +446,27 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
     ) -> None:
         """Override upstream Triton _prepare_decode_inputs_kernel for 310P."""
         del skip_attn
-        prepare_decode_inputs_cpu(
-            self.draft_tokens[:num_reqs, 0],
-            input_batch.seq_lens,
-            num_rejected,
-            self.input_buffers,
-            self.sample_src_positions,
-            self.max_model_len,
-            self.max_num_reqs,
-            self.advance_draft_positions,
-        )
+        if self._device_second_draft:
+            if any(t.device != self._draft_offsets.device for t in (
+                self.draft_tokens, input_batch.seq_lens, num_rejected, self.sample_src_positions,
+            )):
+                raise RuntimeError("Qwen4 second draft inputs must share one NPU")
+            _prepare_second_draft(
+                self.input_buffers, self.draft_tokens[:num_reqs, 0], input_batch.seq_lens,
+                num_rejected, self.sample_src_positions, self.max_model_len,
+                self.advance_draft_positions, self._draft_offsets,
+            )
+        else:
+            prepare_decode_inputs_cpu(
+                self.draft_tokens[:num_reqs, 0],
+                input_batch.seq_lens,
+                num_rejected,
+                self.input_buffers,
+                self.sample_src_positions,
+                self.max_model_len,
+                self.max_num_reqs,
+                self.advance_draft_positions,
+            )
         num_tokens_padded = getattr(batch_desc, "num_tokens", num_reqs) if batch_desc is not None else num_reqs
         num_tokens_padded = min(num_tokens_padded, self.input_buffers.input_ids.shape[0])
         if num_tokens_padded > num_reqs:
@@ -308,6 +477,13 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
 
     @torch.inference_mode()
     def propose(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        # A draft may only follow pages resolved during this very proposal.
+        try:
+            return self._propose_310p(*args, **kwargs)
+        finally:
+            self._draft_pages = None
+
+    def _propose_310p(self, *args, **kwargs):
         if get_async_mtp_commit() is not None:
             # Async MTP step 0 prepares inputs on device; skip pre-step0 host D2H.
             return super().propose(*args, **kwargs)
@@ -367,39 +543,59 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         seq_lens_cpu_upper_bound: torch.Tensor | None = None,
         num_speculative_steps: int | None = None,
     ) -> None:
-        """K>1 draft decode: per-step FULL replay or eager CPU slot mappings."""
+        """K>1 draft decode with per-step slot mappings."""
         commit = get_async_mtp_commit()
         if commit is not None:
             commit()
             set_async_mtp_commit(None)
 
-        assert seq_lens_cpu_upper_bound is not None
-        positions = self.input_buffers.positions[:num_reqs]
-        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
-        idx_mapping = self.idx_mapping[:num_reqs]
-        seq_ub = seq_lens_cpu_upper_bound
-        rejected = getattr(self, "_last_num_rejected_cpu", None)
-        if rejected is not None and rejected.numel() >= num_reqs:
-            seq_ub = seq_lens_cpu_upper_bound.clone()
-            seq_ub[:num_reqs] = seq_ub[:num_reqs] - rejected[:num_reqs].to(seq_ub.dtype)
-
         assert num_speculative_steps is not None
-        # The captured single-step decode graph writes only to draft_tokens[:, 1]
-        # and does not advance inputs between steps, so keep K>2 draft decode eager.
+        # The upstream full-step graph only writes draft_tokens[:, 1]. Our
+        # separate forward-only graphs leave sampling and advancement outside.
         use_full = batch_desc.cg_mode == CUDAGraphMode.FULL and num_speculative_steps <= 2
         draft_cg_mode = CUDAGraphMode.FULL if use_full else CUDAGraphMode.NONE
         attn_metadata = None
         slot_mappings_by_layer = None
+        seq_ub = None
         # vLLM #60335 passes the per-batch step count on main.
         for step in range(1, num_speculative_steps):
+            if (self._draft_pages is not None and not skip_attn and not use_full and num_tokens_across_dp is None
+                    and num_reqs == batch_desc.num_tokens == 1 and self.advance_draft_positions
+                    and 1 in self._draft_graphs and self._draft_graphs[1].graph is not None):
+                # The one-row replay needs only the live page tables and the
+                # device sequence length. Keep upstream sampling and updates.
+                self._set_draft_step(step)
+                self._next_graph = self._draft_graphs[1]
+                try:
+                    self._generate_draft(1, 1, None, None, None, num_speculative_steps=num_speculative_steps)
+                finally:
+                    self._next_graph = None
+                continue
             if not skip_attn and (self.advance_draft_positions or step == 1):
-                # Host slot_mapping + attn metadata must run outside capture.
-                slot_mappings_by_layer = self._compute_draft_slot_mappings(
-                    idx_mapping,
-                    query_start_loc,
-                    positions,
-                    batch_desc.num_tokens,
-                )
+                # Only the upstream metadata builder needs the host upper
+                # bound. A complete draft replay stays on the device buffers.
+                if seq_ub is None:
+                    assert seq_lens_cpu_upper_bound is not None
+                    seq_ub = seq_lens_cpu_upper_bound
+                    rejected = getattr(self, "_last_num_rejected_cpu", None)
+                    if rejected is not None and rejected.numel() >= num_reqs:
+                        seq_ub = seq_ub.clone()
+                        seq_ub[:num_reqs] -= rejected[:num_reqs].to(seq_ub.dtype)
+                    positions = self.input_buffers.positions[:num_reqs]
+                    query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+                    idx_mapping = self.idx_mapping[:num_reqs]
+                if self._device_second_draft:
+                    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+                    slots = _second_draft_slots(
+                        self.block_tables, idx_mapping, positions, batch_desc.num_tokens, PAD_SLOT_ID,
+                        self.max_model_len,
+                    )
+                    slot_mappings_by_layer = build_slot_mappings_by_layer(slots, self.kv_cache_config)
+                else:
+                    slot_mappings_by_layer = self._compute_draft_slot_mappings(
+                        idx_mapping, query_start_loc, positions, batch_desc.num_tokens,
+                    )
                 attn_metadata = self._build_draft_attn_metadata(
                     num_reqs=num_reqs,
                     num_reqs_padded=batch_desc.num_reqs or num_reqs,

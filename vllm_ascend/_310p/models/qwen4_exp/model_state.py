@@ -6,9 +6,17 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
-from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+from vllm_ascend._310p.models.qwen4_exp.execution import DEVICE_QSA_METADATA, MAX_VERIFY_WIDTH, OPTIMIZED, STABLE_BATCH
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
+
+
+def _uses_310p_gdn(layer):
+    # patch_idex_310 installs the 310P forward on vLLM's Qwen class in
+    # place. Its instances do not inherit AscendGatedDeltaNetAttention310.
+    return isinstance(layer, AscendGatedDeltaNetAttention310) or (
+        not OPTIMIZED and getattr(type(layer), "_forward_core", None) is AscendGatedDeltaNetAttention310._forward_core
+    )
 
 
 class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybridModelState):
@@ -32,13 +40,14 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         max_len = vllm_config.model_config.max_model_len
         self._graph_long_qsa = None
         if max_len > budget and not OPTIMIZED:
-            if self._graph_query_len not in (1, 2) or budget != 2048:
-                raise ValueError("Generic QSA graph expects K=0/1 and a 2048-token indexer budget")
+            if not 1 <= self._graph_query_len <= MAX_VERIFY_WIDTH or budget != 2048:
+                raise ValueError("Generic QSA graph expects K=0..7 and a 2048-token indexer budget")
             # Only single-request decode is replayed, even when the scheduler
             # admits more sequences. Include the final incomplete group.
             width = self._graph_query_len
             self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
             self._graph_group_columns = torch.arange((max_len + 3) // 4, device=device, dtype=torch.long)
+            self._graph_row_layouts = {} if DEVICE_QSA_METADATA else None
             self._graph_long_qsa = (
                 torch.zeros(width, device=device, dtype=torch.long),
                 torch.zeros(1, device=device, dtype=torch.long),
@@ -102,7 +111,7 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         for group, host_table in zip(kv_cache_config.kv_cache_groups, input_batch.block_tables_np, strict=True):
             for name in group.layer_names:
                 layer = layers[name]
-                if not isinstance(layer, AscendGatedDeltaNetAttention310):
+                if not _uses_310p_gdn(layer):
                     continue
                 conv_state, ssm_state = layer.kv_cache
                 history = layer.conv_kernel_size - 1
@@ -146,6 +155,26 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             if start + batch.num_tokens > 262144:
                 raise ValueError('long verify cannot access the scheduler reserve')
         if not active:
+            if DEVICE_QSA_METADATA and not capture:
+                from .qsa_fallback import bind_target_step
+
+                bind_target_step(batch, metadata, self.qsa_prepared_input_adapter._layers)
+            if (STABLE_BATCH and batch.num_reqs > 1 and batch.num_tokens > MAX_VERIFY_WIDTH
+                    and not getattr(batch, "is_dummy", False)):
+                from .execution import moe_splits
+                from .ple import _ple_sum_splits
+
+                # Schedule mixed batches once, using the host lengths already
+                # supplied by vLLM. The actual dot products stay on device.
+                for item in metadata.values():
+                    if isinstance(item, PleShortConvAttentionMetadata):
+                        lengths = batch.num_scheduled_tokens[:batch.num_reqs]
+                        item.ple_310_sum_splits = _ple_sum_splits(lengths)
+                        item.moe_310_splits = moe_splits(
+                            lengths, batch.prefill_len_np[:batch.num_reqs], batch.is_prefilling_np[:batch.num_reqs],
+                            expert_parallel=self.vllm_config.parallel_config.enable_expert_parallel,
+                        )
+                        break
             if not capture and self.vllm_config.num_speculative_tokens:
                 accepted = self._num_accepted_tokens_cpu[batch.idx_mapping_np]
                 scheduled = batch.num_scheduled_tokens
@@ -188,11 +217,12 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             if not OPTIMIZED:
                 from .qsa_fallback import refresh_rows
 
-                refresh_rows(kv_rows, self._graph_main_columns, main.block_table[0], page, pos[-1:])
+                refresh_rows(kv_rows, self._graph_main_columns, main.block_table[0], page, pos[-1:],
+                             layouts=self._graph_row_layouts)
                 # Only completed groups own a slot, including near a page boundary.
                 last_group = ((pos[-1:] + 1) // 4 - 1).clamp_min(0)
                 refresh_rows(group_rows, self._graph_group_columns, compressed.block_table[0],
-                             group_page, last_group)
+                             group_page, last_group, layouts=self._graph_row_layouts)
                 if not self._generic_replayed:
                     print("QWEN4_GENERIC_REPLAY", tokens, page, group_page, flush=True)
                     self._generic_replayed = True

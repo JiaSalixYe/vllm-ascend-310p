@@ -1,4 +1,4 @@
-# Modified to dispatch optional 310P TP2 prefill projections.
+# Modified for optional TP2 prefill kernels and generic 310P W8A8 projections.
 #
 # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 #
@@ -23,6 +23,7 @@ import torch_npu
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_ep_group
 
+from vllm_ascend._310p.models.qwen4_exp.execution import STABLE_BATCH, batch_splits
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 from vllm_ascend.ops.fused_moe.dataclass.fused_experts import MoEWeights, build_fused_experts_input
 from vllm_ascend.ops.fused_moe.dataclass.moe_mlp import MoEMlpComputeInput
@@ -93,10 +94,16 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
         shared_experts_input: torch.Tensor | None,
     ) -> torch.Tensor:
         topk_weights = topk_weights.to(self.in_dtype)
+        if (STABLE_BATCH and not torch.compiler.is_compiling() and x.ndim == 2 and x.shape[0] > 8
+                and topk_ids.shape == topk_weights.shape == (x.shape[0], 8)
+                and layer.ascend_pertoken_scale is None and layer.ascend_mc2_mask is None):
+            sizes = batch_splits("moe_310_splits")
+            if sizes and sum(sizes) == x.shape[0]:
+                return _dispatch_segments(self._dispatch, layer, x, topk_weights, topk_ids, sizes)
+        return self._dispatch(layer, x, topk_weights, topk_ids)
 
-        moe_comm_method = _EXTRA_CTX.moe_comm_method
-
-        final_hidden_states = moe_comm_method.fused_experts(
+    def _dispatch(self, layer, x, topk_weights, topk_ids):
+        return _EXTRA_CTX.moe_comm_method.fused_experts(
             fused_experts_input=build_fused_experts_input(
                 hidden_states=x,
                 topk_weights=topk_weights,
@@ -112,7 +119,6 @@ class AscendW8A8DynamicFusedMoEMethod310(AscendMoEScheme):
             ),
             quant_method=self,
         )
-        return final_hidden_states
 
     def _get_group_list(self, mlp_compute_input: MoEMlpComputeInput) -> torch.Tensor:
         """Return the cumulative-sum group_list expected by 310P kernels."""
@@ -240,6 +246,20 @@ class AscendW8A8DynamicLinearMethod310(AscendW8A8Linear310pScheme):
         layer.weight.data = maybe_trans_nz(layer.weight.data).transpose(0, 1)
         layer.weight_scale.data = layer.weight_scale.data.flatten()
         layer.weight_offset.data = layer.weight_offset.data.flatten()
+
+
+def _dispatch_segments(dispatch, layer, x, weights, ids, sizes):
+    """Sort and combine each segment locally. The shared expert and TP reduction still run once."""
+    results = [dispatch(layer, part, w, k) for part, w, k in
+               zip(x.split(sizes), weights.split(sizes), ids.split(sizes), strict=True)]
+    # Use the first dispatch and last compute/combine events. This keeps
+    # shared activation ordered after all the routed GMM1 launches.
+    final = results[-1]
+    final.before_dispatch_evt = results[0].before_dispatch_evt
+    final.routed_out = torch.cat([r.routed_out for r in results], dim=0)
+    if final.expert_tokens is not None:
+        final.expert_tokens = sum((r.expert_tokens for r in results[:-1]), final.expert_tokens)
+    return final
 
 
 def _project(*, x, quantized_weight, weight_scale, group_list, quant_mode):

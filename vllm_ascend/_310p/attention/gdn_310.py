@@ -25,11 +25,38 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
+from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.gdn_310 import npu_recurrent_gated_delta_rule_310
 from vllm_ascend.attention.utils import maybe_save_kv_layer_to_connector
 from vllm_ascend.utils import enable_sp
+
+
+def _pack_short_verify(state, indices, accepted, cu, total):
+    """Rebase the previous SSM checkpoint before compacting short verify rows.
+
+    The recurrent kernel uses the *current* query length to bound the
+    *previous* accepted count. A truncated verify (e.g. 3 -> 2 at the
+    context limit) would otherwise return without writing its output.
+    Only real speculative rows reach here. Keep the original counts for
+    convolution and PLE, which address their history independently.
+    """
+    previous = indices.gather(1, (accepted.long() - 1).reshape(-1, 1)).flatten()
+    rows = state.view(state.shape[0], -1)
+    rows.index_copy_(0, indices[:, 0].long().contiguous(), rows.index_select(0, previous.long()))
+    if indices.shape[0] == 1:
+        packed = indices[0, :total].contiguous()
+    else:
+        # Variable lengths must be packed in request order. Use a known
+        # output shape throughout to avoid a device-to-host length read.
+        starts = cu[:-1].long()
+        markers = torch.zeros(total, dtype=torch.int32, device=indices.device)
+        markers.index_copy_(0, starts, torch.ones_like(starts, dtype=torch.int32))
+        owner = markers.cumsum(0, dtype=torch.int32).long() - 1
+        column = torch.arange(total, device=indices.device) - starts.index_select(0, owner)
+        packed = indices.flatten().index_select(0, owner * indices.shape[1] + column)
+    return packed, torch.ones_like(accepted)
 
 
 def _zero_padded_tokens(
@@ -264,6 +291,11 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
             # 2.1: Process the multi-query part
             if spec_sequence_masks is not None:
                 num_spec = attn_metadata.num_spec_decodes
+                indices = spec_state_indices_tensor[:num_spec]
+                accepted = spec_causal_conv1d_meta.num_accepted_tokens[:num_spec]
+                cu = spec_query_start_loc[: num_spec + 1]
+                if not OPTIMIZED and indices.ndim == 2 and 0 < value_spec.shape[1] < indices.numel():
+                    indices, accepted = _pack_short_verify(ssm_state, indices, accepted, cu, value_spec.shape[1])
                 core_attn_out_spec = npu_recurrent_gated_delta_rule_310(
                     q=query_spec,
                     k=key_spec,
@@ -271,9 +303,9 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
                     g=g_spec,
                     beta=beta_spec,
                     state=ssm_state,
-                    cu_seqlens=spec_query_start_loc[: num_spec + 1],
-                    ssm_state_indices=spec_state_indices_tensor[:num_spec],
-                    num_accepted_tokens=spec_causal_conv1d_meta.num_accepted_tokens[:num_spec],
+                    cu_seqlens=cu,
+                    ssm_state_indices=indices,
+                    num_accepted_tokens=accepted,
                     use_qk_l2norm_in_kernel=True,
                 )
             else:

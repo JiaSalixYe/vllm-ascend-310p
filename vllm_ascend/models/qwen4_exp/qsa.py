@@ -1076,6 +1076,13 @@ class AscendQSACompressedKeyCache(qsa_indexer.QSACompressedKeyCache):
 
 upstream_indexer.apply_qsa_rope = apply_qsa_rope
 upstream_indexer.QSACompressedKeyCache = AscendQSACompressedKeyCache
+if is_310p():
+    from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED as _TUNED_TP2
+
+    if not _TUNED_TP2:
+        from vllm_ascend._310p.models.qwen4_exp.qsa_cache import Ascend310PQSARawKeyCache
+
+        upstream_indexer.QSARawKeyCache = Ascend310PQSARawKeyCache
 upstream_qsa.QSAIndexer = AscendQSAIndexer
 upstream_qsa.Qwen4ExpQSAImpl = AscendQSAImpl  # type: ignore[attr-defined]
 upstream_qsa.Qwen4ExpQSABackend = AscendQSABackend  # type: ignore[attr-defined]
@@ -1192,7 +1199,7 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             speculative = vllm_config.speculative_config
             self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
             tp = vllm_config.parallel_config.tensor_parallel_size
-            from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+            from vllm_ascend._310p.models.qwen4_exp.execution import MAX_VERIFY_WIDTH, OPTIMIZED
             self._use_reference_qsa = not OPTIMIZED
             if (self._use_reference_qsa or self._long_qsa_310) and (
                 vllm_config.model_config.dtype != torch.float16
@@ -1211,12 +1218,13 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             compilation = vllm_config.compilation_config
             graph_decode = (
                 compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-                and (speculative is None or (speculative.method == "mtp" and speculative.num_speculative_tokens == 1))
                 and vllm_config.parallel_config.data_parallel_size == 1
                 and vllm_config.parallel_config.pipeline_parallel_size == 1
             )
             supported_spec = speculative is None or (
-                speculative.method == "mtp" and speculative.num_speculative_tokens == 1
+                speculative.method == "mtp"
+                and (speculative.num_speculative_tokens == 1
+                     or (not OPTIMIZED and 1 < speculative.num_speculative_tokens < MAX_VERIFY_WIDTH))
             )
             if (
                 vllm_config.cache_config.cache_dtype not in ("auto", "float16")
@@ -1228,8 +1236,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 or vllm_config.kv_transfer_config is not None
             ):
                 raise ValueError(
-                    "310P Qwen4 requires local KV without prefix cache. "
-                    "Use eager or FULL_DECODE_ONLY and at most one MTP draft."
+                    "310P Qwen4 requires local KV, eager or FULL_DECODE_ONLY. "
+                    "Disable prefix caching and use generic for MTP K=2..7. Tuned TP2 supports K=1."
                 )
         effective_cache_dtype = upstream_qsa.qsa_kv_cache_dtype(vllm_config.cache_config, prefix)
         kv_format = resolve_qsa_kv_cache_format(quant_config, prefix, effective_cache_dtype=effective_cache_dtype)

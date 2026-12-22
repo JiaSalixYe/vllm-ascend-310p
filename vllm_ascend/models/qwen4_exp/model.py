@@ -66,7 +66,7 @@ hc_ops = torch_hc if is_310p() else triton_hc
 upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
-from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED, TP
+from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED, STABLE_BATCH, TP
 
 if OPTIMIZED:
     sys.path.insert(0, "/hc")
@@ -119,6 +119,70 @@ def _build_ascend_ple(config, vllm_config: VllmConfig, **kwargs) -> Qwen4ExpPLEL
 
 # The upstream decoder resolves this module global when it creates each PLE.
 upstream_model.Qwen4ExpPLELayer = _build_ascend_ple
+
+
+def _gate_segments(metadata, rows):
+    """Reuse QSA's existing request boundaries. Never copy activations to the host."""
+    if not isinstance(metadata, dict):
+        return ()
+    for layer in metadata.values():
+        plan = getattr(layer, "qsa_request_plan", None)
+        if not plan:
+            continue
+        if len(plan) == 1 or plan[-1].query_end != rows:
+            return ()
+        segments = []
+        for req in plan:
+            start, end = req.query_start, req.query_end
+            if start != (segments[-1][1] if segments else 0) or end <= start:
+                return ()
+            small = end - start <= 128
+            if segments and segments[-1][2] == small and end - segments[-1][0] <= 1024:
+                segments[-1] = (segments[-1][0], end, small)
+            else:
+                segments.append((start, end, small))
+        return tuple(segments) if any(small for _, _, small in segments) else ()
+    return ()
+
+
+def _gate_layout(rows):
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    if not is_forward_context_available():
+        return ()
+    return _gate_segments(get_forward_context().attn_metadata, rows)
+
+
+def _install_scalar_gate(gate):
+    """Keep the original per-request accumulation for both short and long prompts."""
+    original = gate.forward
+
+    def forward(x):
+        if (
+            x.ndim != 2 or x.shape[1] != 2048 or x.dtype != torch.float16
+            or (not STABLE_BATCH and x.shape[0] > 128)
+            or gate.weight.shape != (1, 2048) or gate.weight.dtype != x.dtype or gate.bias is not None
+        ):
+            return original(x)
+        # Keep the native long prefill. Extending the short FP32 reduction
+        # to long inputs changes routing even with a single active request.
+        if STABLE_BATCH and x.shape[0] > 128:
+            parts = _gate_layout(x.shape[0])
+            if not parts:
+                return original(x)
+            weight = gate.weight.float()
+            out = []
+            for start, end, small in parts:
+                segment = x[start:end]
+                if small:
+                    out.append((segment.float() * weight).sum(-1, keepdim=True).to(x.dtype))
+                else:
+                    out.append(original(segment)[0])
+            return torch.cat(out, dim=0), None
+        value = (x.float() * gate.weight.float()).sum(-1, keepdim=True)
+        return value.to(x.dtype), None
+
+    gate.forward = forward
 
 
 def _exact_ple_indices(backbone, weights, expected=None):
@@ -205,25 +269,14 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
             for layer in self.layers[self.start_layer : self.end_layer]:
                 if hasattr(layer, "linear_attn"):
                     shard_gdn_heads_over_pcp(layer.linear_attn, parallel)
+        for decoder in self.layers:
+            gate = getattr(decoder.mlp, "shared_expert_gate", None)
+            if gate is not None:
+                _install_scalar_gate(gate)
+
         # With max_num_seqs=1 the PLE query-start buffer has a static length of
         # two. Marking that length dynamic makes TorchDynamo reject the static
         # specialization used by PLE during FULL_DECODE_ONLY graph capture.
-        # 310P3 W8A8 TP2: the replicated, unquantized scalar linear can
-        # round in either direction for the same FP16 input on both ranks.
-        def _scalar_gate(gate):
-            original=gate.forward
-            def forward(x):
-                if (x.ndim!=2 or x.shape[1]!=2048 or x.shape[0]>128 or x.dtype!=torch.float16 or
-                        gate.weight.shape!=(1,2048) or gate.weight.dtype!=x.dtype or
-                        gate.bias is not None):
-                    return original(x)
-                value=(x.float()*gate.weight.float()).sum(-1,keepdim=True)
-                return value.to(x.dtype),None
-            gate.forward=forward
-        for _decoder in self.layers:
-            _gate=getattr(_decoder.mlp,'shared_expert_gate',None)
-            if _gate is not None:
-                _scalar_gate(_gate)
         dynamic_arg_dims = getattr(self, "_dynamic_arg_dims", None)
         if dynamic_arg_dims is not None:
             self._dynamic_arg_dims = {
