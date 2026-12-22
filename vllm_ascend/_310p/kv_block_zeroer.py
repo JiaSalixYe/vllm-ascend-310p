@@ -65,11 +65,12 @@ class AscendKVBlockZeroer310(KVBlockZeroer):
             for layer_name in group.layer_names:
                 if layer_name in runner_only_attn_layers:
                     continue
-                kv_tuple = static_forward_context[layer_name].kv_cache
-                # Qwen4's QSA cache is a variable-length tensor tuple, not a
-                # separate (K, V) pair; 310P zeroing stays disabled for
-                # non-speculative decode, so just collect the tensors we find.
-                for kv in kv_tuple:
+                cache = static_forward_context[layer_name].kv_cache
+                # QSA stores main K/V as a tuple but compressed keys as one
+                # page-major tensor. Iterating the latter would drop the page
+                # axis and zero rows in unrelated requests on block reuse.
+                tensors = (cache,) if torch.is_tensor(cache) else cache
+                for kv in tensors:
                     if not torch.is_tensor(kv):
                         continue
                     dp = kv.data_ptr()

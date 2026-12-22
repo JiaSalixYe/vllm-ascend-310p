@@ -52,6 +52,20 @@ def helpers(path, *names):
 
 
 class PrecisionTest(unittest.TestCase):
+    def test_mtp_block_reuse(self):
+        f = helpers("kv_block_zeroer.py", "init_meta", "zero_block_ids")
+        f["FullAttentionSpec"] = spec_type = type("Spec", (), {"block_size": 16})
+        group = NS(kv_cache_spec=spec_type(), kv_cache_group_id=0, layer_names=["kv", "compressed"])
+        main = tuple(torch.ones(5, 16, 1, 8) for _ in range(2))
+        compressed = torch.ones(5, 1, 4, 8)
+        ctx = {"kv": NS(kv_cache=main), "compressed": NS(kv_cache=compressed)}
+        zeroer = NS()
+        f["init_meta"](zeroer, [group], [[16]], "auto", set(), ctx)
+        f["zero_block_ids"](zeroer, [0, 3])
+        for tensor in (*main, compressed):
+            self.assertFalse(tensor[[0, 3]].any())
+            self.assertTrue(tensor[[1, 2, 4]].all())
+
     def test_ple_decode_rows(self):
         """Compare the real safetensors reader for short batches, including failed hints."""
         import json
