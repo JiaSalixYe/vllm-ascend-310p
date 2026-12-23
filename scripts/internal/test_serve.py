@@ -40,7 +40,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                 route=None, mode=None, cpus=16, **settings):
             log.write_text("")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], TEST_CPUS=str(cpus))
-            for key in ("QWEN4_HC", "QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
+            for key in ("QWEN4_GENERIC_FAST", "QWEN4_HC", "QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
                         "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
                         "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
                         "QWEN4_GDN_ALIGN", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
@@ -187,7 +187,31 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, MAX_MODEL_LEN="2", MTP_K="2", status=2)
         run(model, MAX_NUM_BATCHED_TOKENS="2", MTP_K="2", status=2)
         assert "QWEN4_PATH=tp2" in run(model, MTP_K="1")
+        run(model, GENERIC_FAST="yes", status=2, error="QWEN4_GENERIC_FAST")
+        run(model, GENERIC_FAST="1", route="tp2", status=2, error="generic")
+        run(model, GENERIC_FAST="1", HC="", status=2, error="QWEN4_HC")
+        run(model, GENERIC_FAST="1", MAX_MODEL_LEN="bad", status=2, error="positive decimal")
+        assert "QWEN4_PATH=tp2" in run(model, GENERIC_FAST="0")
+        preset = run(model, GENERIC_FAST="1")
+        for part in ("QWEN4_PATH=generic", "--max-num-batched-tokens 2048", "QWEN4_PLE_LOOKUP=window",
+                     "QWEN4_QSA=pipe", "QWEN4_QSA_METADATA=device", "QWEN4_HC=fused", "P29_BATCH=1",
+                     "TailAlignedPrefillScheduler", "QWEN4_MTP_DRAFT=graph", "QWEN4_MTP_QSA=batch",
+                     "--no-enable-prefix-caching"):
+            assert part in preset, part
+        assert "QWEN4_BATCH_MODE=stable" not in preset and "--enable-expert-parallel" not in preset
+        override = run(model, GENERIC_FAST="1", QSA="local", HC="torch", MTP_DRAFT="eager",
+                       GDN_ALIGN="0", MAX_NUM_BATCHED_TOKENS="512", MAX_NUM_SEQS="2", MTP_QSA="serial",
+                       PLE_LOOKUP="mapped", QSA_METADATA="native")
+        assert "QWEN4_QSA=local" in override and "QWEN4_PLE_LOOKUP=mapped" in override
+        assert "QWEN4_BATCH_MODE=replay" in override and "--max-num-batched-tokens 512" in override
+        assert "QWEN4_BATCH_MODE=" not in run(model, GENERIC_FAST="1", MAX_NUM_SEQS="4", BATCH_MODE="native")
+        assert "QWEN4_BATCH_MODE=stable" in run(model, GENERIC_FAST="1", MAX_NUM_SEQS="4", BATCH_MODE="stable")
         assert "QWEN4_BATCH_MODE=replay" in run(model, BATCH_MODE="replay")
+        assert not any(v in override for v in ("QWEN4_HC=", "P29_BATCH=", "QWEN4_MTP_DRAFT=",
+                                                 "QWEN4_MTP_QSA=", "QWEN4_QSA_METADATA=", "TailAligned"))
+        for options in (dict(mode="graph"), dict(mode="eager"), dict(mode="eager-mtp"), dict(MTP_K="2"),
+                        dict(EP="1"), dict(MAX_MODEL_LEN="2048")):
+            assert "QWEN4_MTP_DRAFT=graph" not in run(model, GENERIC_FAST="1", **options)
         run(model, route="tp2", HC="fused", status=2, error="generic")
         run(model, route="generic", HC="invalid", status=2, error="QWEN4_HC")
         assert "P29_BATCH" not in run(model, route="generic", HC="torch")

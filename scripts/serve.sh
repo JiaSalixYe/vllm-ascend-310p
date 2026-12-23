@@ -12,6 +12,16 @@ fi
 # The tuned TP2 kernels require their original cache geometry. An explicit
 # scheduling override selects the paged path unless the caller pins a path.
 path=${QWEN4_PATH-auto}
+fast=${QWEN4_GENERIC_FAST-0}
+[[ $fast == 0 || $fast == 1 ]] || { echo "QWEN4_GENERIC_FAST must be 0 or 1" >&2; exit 2; }
+if [[ $fast == 1 ]]; then
+  [[ $path == auto || $path == generic ]] ||
+    { echo "QWEN4_GENERIC_FAST requires QWEN4_PATH=generic or auto" >&2; exit 2; }
+  path=generic
+  # Assign only absent options. Empty or invalid values still go through validation.
+  : "${QWEN4_PLE_LOOKUP=window}" "${QWEN4_QSA=pipe}" "${QWEN4_QSA_METADATA=device}"
+  : "${QWEN4_HC=fused}" "${QWEN4_GDN_ALIGN=tail}" "${QWEN4_MAX_NUM_BATCHED_TOKENS=2048}"
+fi
 mtp_k=${QWEN4_MTP_K-1}
 batch_mode=${QWEN4_BATCH_MODE-native}
 ep=${QWEN4_EP-0}
@@ -74,6 +84,15 @@ case "$mtp_argmax" in
       { echo "Local draft argmax requires generic MTP" >&2; exit 2; } ;;
   *) echo "QWEN4_MTP_ARGMAX must be full or local" >&2; exit 2 ;;
 esac
+if [[ $fast == 1 && $mode == graph-mtp && $mtp_k == 1 ]]; then
+  : "${QWEN4_MTP_QSA=batch}"
+  # Short contexts cannot capture the sparse draft graph.
+  length=${QWEN4_MAX_MODEL_LEN-9216}
+  if [[ $length =~ ^[1-9][0-9]{0,9}$ ]] && (( length > 2048 )); then
+    : "${QWEN4_MTP_DRAFT=graph}"
+    if [[ $seqs != 1 ]]; then batch_mode=${QWEN4_BATCH_MODE-replay}; fi
+  fi
+fi
 mtp_draft=${QWEN4_MTP_DRAFT-eager}
 prepare_default=host
 if (( mtp_k > 1 )); then prepare_default=npu; fi
@@ -228,6 +247,9 @@ if ! [[ $devices =~ ^(0|[1-9][0-9]*)(,(0|[1-9][0-9]*))*$ ]] ||
   exit 2
 fi
 if [[ $path == generic ]]; then
+  if [[ $fast == 1 ]]; then
+    echo "Generic fast preset: PLE=$ple_lookup QSA=$qsa metadata=$qsa_metadata HC=$hc GDN=$align batch_mode=$batch_mode draft=$mtp_draft verify=$mtp_qsa" >&2
+  fi
   echo "Experimental generic TP$tp: $mode, length=$length, batch=$batch, sequences=$seqs, blocks=$blocks. Check host RAM, idle devices and HCCL connectivity." >&2
 fi
 if [[ $profile_name == release ]]; then
