@@ -117,6 +117,7 @@ case "$mtp_qsa" in
 esac
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
+  [[ ! -v QWEN4_HC ]] || { echo "Set QWEN4_PATH=generic to configure QWEN4_HC" >&2; exit 2; }
   [[ $mtp_k == 1 ]] || { echo "Use QWEN4_PATH=generic for MTP K>1" >&2; exit 2; }
   [[ $batch_mode == native ]] || { echo "Stable batches require QWEN4_PATH=generic" >&2; exit 2; }
   [[ $ep == 0 ]] || { echo "Expert parallelism requires QWEN4_PATH=generic" >&2; exit 2; }
@@ -132,6 +133,8 @@ if [[ $path == tp2 && $tp == 2 ]]; then
            --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
            --num-gpu-blocks-override 240 --max-model-len 262145 --max-num-batched-tokens 4096)
 elif [[ $path == generic ]]; then
+  hc=${QWEN4_HC-torch}
+  [[ $hc == torch || $hc == fused ]] || { echo "QWEN4_HC must be torch or fused" >&2; exit 2; }
   qsa=${QWEN4_QSA-auto}
   case "$qsa" in
     auto|local|pipe) ;;
@@ -319,6 +322,9 @@ if [[ $path == tp2 ]]; then
   params+=(-e P29_BATCH=1)
 else
   params+=(-e QWEN4_QSA="$qsa")
+  if [[ $hc == fused ]]; then
+    params+=(-e QWEN4_HC=fused -e P29_BATCH=1)
+  fi
   if [[ $qsa_metadata == device ]]; then
     params+=(-e QWEN4_QSA_METADATA=device)
   fi

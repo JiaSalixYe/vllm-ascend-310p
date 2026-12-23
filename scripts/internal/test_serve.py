@@ -40,7 +40,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                 route=None, mode=None, cpus=16, **settings):
             log.write_text("")
             env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"], TEST_CPUS=str(cpus))
-            for key in ("QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
+            for key in ("QWEN4_HC", "QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
                         "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
                         "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
                         "QWEN4_GDN_ALIGN", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
@@ -187,6 +187,9 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, MAX_MODEL_LEN="2", MTP_K="2", status=2)
         run(model, MAX_NUM_BATCHED_TOKENS="2", MTP_K="2", status=2)
         assert "QWEN4_PATH=tp2" in run(model, MTP_K="1")
+        run(model, route="tp2", HC="fused", status=2, error="generic")
+        run(model, route="generic", HC="invalid", status=2, error="QWEN4_HC")
+        assert "P29_BATCH" not in run(model, route="generic", HC="torch")
         run(model, route="generic", QSA="invalid", status=2)
         assert "QWEN4_QSA=pipe " in run(model, route="generic", QSA="pipe")
         assert "QWEN4_QSA=" not in run(model, route="tp2", QSA="pipe")
@@ -250,7 +253,9 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             devices = ",".join(map(str, range(int(tp))))
             assert f"ASCEND_VISIBLE_DEVICES={devices} " in multi
             assert f"--tensor-parallel-size {tp} " in multi and f"QWEN4_TP={tp} " in multi
-            assert "QWEN4_QSA=auto " in multi
+            assert "QWEN4_QSA=auto " in multi and "QWEN4_HC=" not in multi
+            fast = run(model, tp=tp, route="generic", HC="fused", QSA="pipe")
+            assert "QWEN4_HC=fused " in fast and "QWEN4_QSA=pipe " in fast and "P29_BATCH=1 " in fast
             assert "--max-model-len 9216" in multi and "QWEN4_PATH=generic" in multi
             assert "--max-num-seqs 1 " in multi and "--max-num-batched-tokens 256 " in multi
             assert "--num-gpu-blocks-override 64 " in multi

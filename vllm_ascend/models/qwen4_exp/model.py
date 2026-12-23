@@ -67,10 +67,11 @@ upstream_hc.grouped_gemma_rmsnorm = hc_ops.grouped_gemma_rmsnorm
 upstream_hc.hc_combine = hc_ops.hc_combine
 upstream_hc.hc_combine_norm = hc_ops.hc_combine_norm
 from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED, STABLE_BATCH, TP
+from vllm_ascend._310p.models.qwen4_exp.prefill import GENERIC_HC
 
-if OPTIMIZED or os.getenv("QWEN4_QSA") == "pipe":
+if OPTIMIZED or GENERIC_HC or os.getenv("QWEN4_QSA") == "pipe":
     sys.path.insert(0, "/hc")
-if OPTIMIZED:
+if OPTIMIZED or GENERIC_HC:
     from model_hc import install as _install_hc
 
     _install_hc(upstream_hc, hc_ops, True)

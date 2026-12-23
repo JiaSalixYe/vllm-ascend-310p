@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""TP2 target prefill. Never dispatch from the MTP draft or graph replay."""
+"""TP2 target prefill and opt-in generic HC and QSA helpers."""
 import os
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -8,13 +8,14 @@ import torch
 
 _target = ContextVar("qwen4_target_prefill", default=None)
 _controls = {}
+GENERIC_HC = os.getenv("QWEN4_PATH") == "generic" and os.getenv("QWEN4_HC") == "fused"
 
 
 @contextmanager
 def target_scope():
     mode = os.environ.get("QWEN4_PREFILL", "p96")
     # A generic TP2 batch can have the same shape as a tuned WY tile,
-    # but the generic worker deliberately does not install the HC kernels.
+    # even when it has opted into HC. Do not enable the TP2 scope for it.
     token = _target.set((mode, {}) if mode in ("p96", "p96-base", "p101") else None)
     try:
         yield
@@ -166,6 +167,10 @@ def convolve(x, w, n):
 
 
 def row_hc(n):
+    # batch_hc validates the device, contiguous FP16 storage and pointers.
+    # These are local rows after sequence partitioning, independent of TP.
+    if GENERIC_HC:
+        return 128 <= n <= 4096 and n % 128 == 0
     return n in (1920, 2048) and optimized()
 
 

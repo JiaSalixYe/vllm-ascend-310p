@@ -1523,6 +1523,17 @@ class QSATest(unittest.TestCase):
                     self.assertEqual(bool(prefill.wy_eligible(tile)), tuned)
                     self.assertEqual(prefill.tile_mode(4096, 4096+n, 0, n) is not None, tuned)
 
+    def test_generic_hc_local_rows(self):
+        with patch.object(prefill, "GENERIC_HC", True), patch.dict(os.environ, QWEN4_PREFILL="generic"), \
+                prefill.target_scope():
+            for rows in (0, 2, 8, 64, 127, 129, 960, 4097, 4224):
+                self.assertFalse(prefill.row_hc(rows))
+            for rows in range(128, 4097, 128):
+                self.assertTrue(prefill.row_hc(rows))
+            self.assertFalse(prefill.optimized())
+            self.assertFalse(prefill.moe_enabled())
+            self.assertIsNone(prefill.tile_mode(4096, 8192, 0, 4096))
+
     def test_aligned_prefill(self):
         for mode in ("p96-base", "p96", "p101"):
             with patch.dict(os.environ, QWEN4_PREFILL=mode), prefill.target_scope():
