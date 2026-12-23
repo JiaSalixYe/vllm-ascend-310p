@@ -7,7 +7,9 @@ PATH = os.getenv("QWEN4_PATH", "tp2" if TP == 2 else "generic")
 if TP < 2 or PATH not in ("tp2", "generic") or (PATH == "tp2" and TP != 2):
     raise ValueError("Invalid 310P Qwen4 execution path")
 OPTIMIZED = PATH == "tp2"
-STABLE_BATCH = not OPTIMIZED and os.getenv("QWEN4_BATCH_MODE") == "stable"
+_BATCH_MODE = os.getenv("QWEN4_BATCH_MODE", "native")
+STABLE_BATCH = not OPTIMIZED and _BATCH_MODE in ("stable", "replay")
+REPLAY_BATCH = not OPTIMIZED and _BATCH_MODE == "replay"
 DEVICE_QSA_METADATA = not OPTIMIZED and os.getenv("QWEN4_QSA_METADATA") == "device"
 # recurrent_gated_delta_rule_v310.h reserves MAX_MTP rows, including the target.
 MAX_VERIFY_WIDTH = 8

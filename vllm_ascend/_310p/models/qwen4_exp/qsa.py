@@ -6,7 +6,7 @@
 
 import torch
 
-from .execution import MAX_VERIFY_WIDTH, STABLE_BATCH
+from .execution import MAX_VERIFY_WIDTH, REPLAY_BATCH, STABLE_BATCH
 
 
 def _attention_softmax(scores, replay_width):
@@ -104,10 +104,34 @@ def _dense_request(query, output, key_cache, value_cache, table, page_size, posi
         values = value_cache[pages, offsets].transpose(0, 1)
         row_pos = (torch.tensor(row_positions, dtype=torch.int32, device=query.device)
                    if device_positions is None else device_positions[start:end].int())
+        if REPLAY_BATCH and replay_width == 2051 and width <= 2048 and min(row_positions) >= 0:
+            _replay_dense_rows(query[start:end], keys, values, row_pos, output[start:end], scale)
+            continue
         allowed = columns[None, :] <= row_pos[:, None]
         _shared_key_attention(query[start:end], keys, values, allowed, output[start:end], scale, replay_width)
         if device_positions is None and min(row_positions) < 0:
             output[start:end].masked_fill_(row_pos[:, None, None] < 0, 0)
+
+
+def _replay_dense_rows(query, keys, values, positions, output, scale):
+    """Match graph verification for short contexts, including masked gaps."""
+    # A graph places the partial group after 512 groups of four, even
+    # when far fewer positions are live. Compacting those gaps changes
+    # FP16 accumulation. Read only the request's already gathered KV.
+    cols = torch.arange(2048, device=query.device)
+    for row in range(len(query)):
+        pos = positions[row:row + 1].long()
+        boundary = ((pos + 1) // 4) * 4
+        tail = boundary + cols[:3]
+        selected = torch.minimum(torch.cat((cols, tail)), pos)
+        valid = torch.cat((cols < boundary, tail <= pos))
+        k = keys.index_select(1, selected)
+        v = values.index_select(1, selected)
+        q = query[row].reshape(k.shape[0], -1, k.shape[-1])
+        scores = torch.bmm(q * scale, k.transpose(1, 2)).float()
+        scores = scores.masked_fill(~valid, float("-inf"))
+        result = torch.bmm(scores.softmax(dim=-1).to(v.dtype), v)
+        output[row].copy_(result.reshape_as(output[row]))
 
 
 def _shared_key_attention(query, keys, values, allowed, output, scale, replay_width=0):

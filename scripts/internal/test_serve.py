@@ -187,6 +187,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, MAX_MODEL_LEN="2", MTP_K="2", status=2)
         run(model, MAX_NUM_BATCHED_TOKENS="2", MTP_K="2", status=2)
         assert "QWEN4_PATH=tp2" in run(model, MTP_K="1")
+        assert "QWEN4_BATCH_MODE=replay" in run(model, BATCH_MODE="replay")
         run(model, route="tp2", HC="fused", status=2, error="generic")
         run(model, route="generic", HC="invalid", status=2, error="QWEN4_HC")
         assert "P29_BATCH" not in run(model, route="generic", HC="torch")

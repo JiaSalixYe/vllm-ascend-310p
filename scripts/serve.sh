@@ -23,8 +23,8 @@ case "$prefix" in
   *) echo "QWEN4_PREFIX_CACHING must be 0 or 1" >&2; exit 2 ;;
 esac
 case "$batch_mode" in
-  native|stable) ;;
-  *) echo "QWEN4_BATCH_MODE must be native or stable" >&2; exit 2 ;;
+  native|stable|replay) ;;
+  *) echo "QWEN4_BATCH_MODE must be native, stable or replay" >&2; exit 2 ;;
 esac
 # The 310P recurrent kernel has eight verification slots including the target.
 [[ $mtp_k =~ ^[1-7]$ ]] || { echo "QWEN4_MTP_K must be 1 to 7" >&2; exit 2; }
@@ -328,8 +328,8 @@ else
   if [[ $qsa_metadata == device ]]; then
     params+=(-e QWEN4_QSA_METADATA=device)
   fi
-  if [[ $batch_mode == stable ]]; then
-    params+=(-e QWEN4_BATCH_MODE=stable)
+  if [[ $batch_mode != native ]]; then
+    params+=(-e QWEN4_BATCH_MODE="$batch_mode")
   fi
   if [[ $mtp_draft == graph ]]; then
     params+=(-e QWEN4_MTP_DRAFT=graph)

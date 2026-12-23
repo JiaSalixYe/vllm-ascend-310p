@@ -8,7 +8,7 @@ import os
 
 import torch
 
-from .execution import MAX_VERIFY_WIDTH, STABLE_BATCH
+from .execution import MAX_VERIFY_WIDTH, REPLAY_BATCH, STABLE_BATCH
 from .qsa import _attention_softmax
 
 _SPARSE_ROWS_PER_TILE = 8
@@ -319,7 +319,7 @@ def _ordered_mask(valid, pos, visible, topk):
     # When all groups fit, best already enumerates consecutive groups.
     # Put the partial group immediately after its predecessors, as in dense
     # attention. Leaving masked gaps before it changes FP16 accumulation.
-    if not STABLE_BATCH:
+    if not STABLE_BATCH or REPLAY_BATCH:
         return valid
     columns = torch.arange(valid.shape[-1], device=valid.device)
     return torch.where(visible <= topk, columns <= pos, valid)

@@ -1885,6 +1885,31 @@ class QSATest(unittest.TestCase):
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 torch.testing.assert_close(actual.sum(-1), torch.ones_like(actual[..., 0]))
 
+    def test_short_verify_matches_graph_with_partial_groups(self):
+        from qwen4_exp import qsa
+
+        # Two paged requests could have disjoint, permuted physical slots.
+        # A masked tail never has to address the next physical page.
+        table = torch.arange(32).flip(0)
+        k, v = (torch.randn(32, 64, 1, 16).half() for _ in range(2))
+        for start in (1, 51, 62, 2040):
+            pos = torch.arange(start, start + 8)
+            slots = table[pos // 64] * 64 + pos % 64
+            q = torch.randn(8, 4, 16).half()
+            expected, actual = torch.empty_like(q), torch.empty_like(q)
+            complete = torch.arange(2048).expand(8, -1)
+            boundary = ((pos[:, None] + 1) // 4) * 4
+            tail = boundary + torch.arange(3)
+            selected = torch.minimum(torch.cat((complete, tail), 1), pos[:, None])
+            visible = torch.cat((complete < boundary, tail <= pos[:, None]), 1)
+            indices = table[selected // 64] * 64 + selected % 64
+            keys, values = (x.flatten(0, 1).index_select(0, slots) for x in (k, v))
+            qsa.graph_paged_qsa(q, keys, values, (k, v), expected, (slots, indices, visible), 0.25)
+            with patch.object(qsa, "REPLAY_BATCH", True):
+                qsa._dense_request(q, actual, k, v, table, 64, pos.tolist(), 0, len(q), 0.25,
+                                   replay_width=2051, device_positions=pos)
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_stable_qsa_order(self):
         from qwen4_exp import qsa_fallback as qsa
 
