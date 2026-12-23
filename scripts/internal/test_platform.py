@@ -597,6 +597,21 @@ class PrefillSchedulerTests(unittest.TestCase):
         for width in (1, 2, 3):
             self.assertEqual(self.tail.schedule((decode, width)), [width])
 
+    def test_tail_defers_tiny_first_piece_only(self):
+        active = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=4735)
+        waiting = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=5137)
+        self.assertEqual(self.tail.schedule((active, 960), (waiting, 64)), [960, 0])
+        self.assertEqual(self.tail.schedule((active, 896), (waiting, 128)), [896, 0])
+        self.assertEqual(self.tail.schedule((active, 832), (waiting, 192)), [832, 192])
+        self.assertEqual(self.tail.schedule((waiting, 64)), [64])
+        short = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=64)
+        self.assertEqual(self.tail.schedule((active, 960), (short, 64)), [960, 64])
+        waiting.num_computed_tokens = 1024
+        self.assertEqual(self.tail.schedule((active, 960), (waiting, 64)), [960, 64])
+        waiting.num_computed_tokens = 0
+        self.tail.scheduler_config.long_prefill_token_threshold = 128
+        self.assertEqual(self.tail.schedule((active, 128), (waiting, 64)), [128, 64])
+
     def test_tail_bounds_and_progress(self):
         for budget in (192, 193, 255, 256, 1024):
             self.tail.max_num_scheduled_tokens = budget
@@ -665,6 +680,40 @@ class PrefillSchedulerTests(unittest.TestCase):
         req.num_computed_tokens = 2309
         scheduler.decisions = [3]
         self.assertEqual(scheduler.schedule((req, 3)), [3])
+
+    def test_avoid_small_prefix_page_tails(self):
+        for cls in (self.unpadded, self.scheduler, self.tail_cls):
+            scheduler = cls(align=True, prefix=True)
+            req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=7936)
+            scheduler.decisions = [1024, 192, 1024]
+            self.assertEqual(scheduler.schedule((req, 1024)), [960])
+            req.num_computed_tokens = 960
+            self.assertEqual(scheduler.schedule((req, 1024)), [192])
+            req.num_computed_tokens = 0
+            self.assertEqual(scheduler.schedule((req, 1024, 3456)), [960])
+            scheduler.block_size = 640
+            scheduler.decisions = [512, 640]
+            self.assertEqual(scheduler.schedule((req, 512)), [448])
+            self.assertEqual(scheduler.schedule((req, 640)), [640])
+            scheduler.block_size = 1152
+            scheduler.max_num_scheduled_tokens = 256
+            req.num_computed_tokens = 768
+            scheduler.decisions = [256]
+            self.assertEqual(scheduler.schedule((req, 256)), [192])
+
+    def test_prefix_budget_and_one_token_tail(self):
+        sched = self.unpadded(align=True, prefix=True)
+        req = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=2303)
+        sched.decisions = [1024, 1024, 128, 1024, 3]
+        self.assertEqual(sched.schedule((req, 1024, 1152)), [960])
+        req.num_prompt_tokens = 2177
+        self.assertEqual(sched.schedule((req, 1024, 1152)), [1024])
+        req.num_prompt_tokens = 2304
+        sched.scheduler_config.long_prefill_token_threshold = 128
+        self.assertEqual(sched.schedule((req, 128)), [128])
+        self.assertEqual(sched.schedule((req, 1024, 1152)), [1024])
+        req.num_computed_tokens = 2305
+        self.assertEqual(sched.schedule((req, 3)), [3])
 
     def test_tail_small_capacity_keeps_alignment(self):
         request = SimpleNamespace(num_computed_tokens=0, num_prompt_tokens=193)
