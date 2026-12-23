@@ -209,7 +209,34 @@ python3 -B -m tests.accuracy.stream --allow-inference --k 0 \
 
 `--prefix-branches` 额外发送六次检索和两次只生成一个 token 的预热。两段长文开头相同，校验码不同。第一组依次问 A、A、B。第二组换一个随机缓存标识，依次问 B、B、A。每组首次应零命中，再问同一题应命中超过公共部分的内容，换题后只允许命中公共部分且须有实际命中。
 
+若已确认服务实际页长，可加 `--prefix-page-size` 做严格检查。它要求同一输入重复请求时命中所有可复用的完整页，至少留下一个 token 计算下一个词的概率。不同问题共用的部分也只能命中整页。下面以本次 TP2 实测的 1,152 为例。请按服务实际配置替换，尤其是更换 TP 时。
+
+```bash
+# 开启缓存后，分别检查整页边界前一位、整页、后一位。
+page=1152
+for n in "$((2 * page - 1))" "$((2 * page))" "$((2 * page + 1))"; do
+  python3 -B -m tests.accuracy.stream --allow-inference --k 0 \
+    --prompt "$n" --output 16 --repeat 2 --prefix-cache --prefix-page-size "$page" --save || break
+done
+```
+
+预期第二次请求分别命中 1,152、1,152、2,304 个 token。随后保留同样的 `QWEN4_GDN_ALIGN=tail` 和其他设置，关闭缓存重启，删去 `--prefix-cache --prefix-page-size "$page"` 再运行一遍。按同一输入长度配对，用 `compare` 和 `--atol 0` 比较。仅比较同一次启动的前后两次回答，可能漏掉首次请求分块不同带来的偏差。
+
 换题前会单独发送一次公共前缀，让服务有机会在分叉前保存递归状态，即使 Prefill 分块大于公共部分也能测。这两次预热不计入首包时间或六次检索的命中统计。每道检索都严格核对六位答案、停止原因、生成 ID 和候选概率。报告只保存公共长度和命中计数，不保存随机标识。用下节命令比较开关缓存的两份续写报告。
+
+<a id="stream-retrieval"></a>
+### 长文找编号，同时测首包时间
+
+先确认服务独占、上下文总预算至少 65,536、单请求能放下 65,280 个输入 token。下面用两芯、关闭 MTP、已开启前缀缓存、页长 1,152 的服务。只开 MTP K=1 时把 `--k 0` 改为 `--k 1`。不确定页长可以去掉 `--prefix-page-size 1152`，此时仍会检查第一次零命中、重复请求确实有命中。
+
+```bash
+python3 -B -m tests.accuracy.stream --allow-inference --k 0 --retrieval \
+  --prompt 65280 --output 256 --repeat 2 --prefix-cache --prefix-page-size 1152 --save
+```
+
+`--retrieval` 将固定长度续写换成带聊天模板的检索题。模型要按顺序返回开头、中间、末尾附近的三个六位编号，答错、没有自然停止或复问的逐 token 结果不同都会失败。允许逗号两侧有空格或使用中文逗号，`format_ok` 单独记录是否完全符合指定格式。输出预算为上限，Decode 按实际输出量去掉首包后计算。命中缓存时 `input_tps` 包含复用的输入，不能用它估算芯片实际计算吞吐。
+
+两次生成使用同一随机缓存标识。对照无缓存服务时，同时去掉 `--prefix-cache --prefix-page-size 1152`。用下节的 `compare` 检查输出与候选概率，只有缓存模式和测量次数也相同时才能加 `--timings`。
 
 ## 离线比较两份报告
 

@@ -42,10 +42,16 @@ def long_case(k, kind="multi"):
     return Case(f"{kind}-{k}k", kind, k * 1024 - 256, 256)
 
 
-def stream_case(prompt, output):
+def stream_case(prompt, output, *, retrieval=False):
     if (type(prompt) is not int or type(output) is not int
             or min(prompt, output) <= 0 or prompt + output > 262144):
         raise ValueError("Use positive counts and at most 262144 total tokens")
+    if type(retrieval) is not bool:
+        raise ValueError("Invalid retrieval mode")
+    if retrieval:
+        if prompt < 4096 or output < 32:
+            raise ValueError("Retrieval needs at least 4096 prompt tokens and a 32-token output budget")
+        return Case("stream-multi", "multi", prompt, output)
     return Case("stream", "station", prompt, output)
 
 

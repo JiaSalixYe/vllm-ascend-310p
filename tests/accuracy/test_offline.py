@@ -213,6 +213,10 @@ class Framework(unittest.TestCase):
                 measure.side_effect = [(trace, first), (trace, second)]
                 with self.assertRaisesRegex(ValueError, "cold request"):
                     stream.main()
+            cmd.extend(["--prefix-page-size", "2"])
+            measure.side_effect = [(trace, cold), (trace, dict(hot, prefix_hits=2))]
+            with self.assertRaisesRegex(ValueError, "Expected 4 cached tokens"):
+                stream.main()
             cmd.append("--save")
             measure.reset_mock()
             measure.side_effect = [(trace, cold), (trace, hot), (trace, dict(hot, ttft_s=0.5, elapsed_s=4))]
@@ -223,14 +227,74 @@ class Framework(unittest.TestCase):
             file, = Path(d).iterdir()
             self.assertNotIn(salt, file.read_text() + output.getvalue())
             saved = json.loads(file.read_text())
+            self.assertEqual(saved["prefix_page_size"], 2)
             self.assertEqual(saved["ttft_reduction_pct"], 62.5)
             self.assertEqual(saved["last_token_reduction_pct"], 50)
             self.assertEqual(saved["warm_median_elapsed_s"], 2.5)
             self.assertEqual(saved["elapsed_reduction_pct"], -25)
             cmd.remove("--prefix-cache")
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                stream.main()
+            page_arg = cmd.index("--prefix-page-size")
+            del cmd[page_arg:page_arg + 2]
             measure.side_effect = [(trace, cold), (trace, hot)]
             with self.assertRaisesRegex(ValueError, "Unexpected prefix"):
                 stream.main()
+
+    def test_retrieval_stream(self):
+        def packet(ids, text, reason=None):
+            choice = dict(token_ids=ids, text=text, logprobs=dict(top_logprobs=[top() for _ in ids]),
+                          finish_reason=reason)
+            return b"data: " + json.dumps(dict(choices=[choice])).encode()
+
+        answer = "625814,381729,946213"
+        prompt = [8] * 7936
+        for suffix, ok, exact in (("381729,946213", True, True), (" 381729, 946213", True, False),
+                                  ("946213,381729", False, False)):
+            lines = [packet([1, 2], "625814,"), packet([3, 4], suffix, "stop"),
+                     b'data: {"usage":{"prompt_tokens":7936,"completion_tokens":4}}', b"data: [DONE]"]
+            with patch.object(stream.time, "monotonic", side_effect=[2, 4, 5, 6]):
+                trace, stats = stream.read_stream(lines, prompt, 256, 0, expected=answer)
+            self.assertEqual((trace["answer_ok"], trace["format_ok"]), (ok, exact))
+            self.assertNotIn(suffix, json.dumps(trace))
+            self.assertEqual(stats["decode_tps"], 1)
+            report = dict(suite="stream", schema=2, prompt=7936, output=256, retrieval=True, rows=[trace])
+            self.assertEqual(bool(evaluate(report, 0)), not ok)
+
+    def test_retrieval_report(self):
+        cmd = ["stream", "--allow-inference", "--retrieval", "--k", "0", "--save", "--repeat", "1"]
+        case = stream.stream_case(7936, 256, retrieval=True)
+        trace = dict(row(case), ids=[1, 2], top=[top(), top()], output_sha256=digest([1, 2]),
+                     max_repeat_32=0, finish="stop", format_ok=False)
+        stats = dict(ttft_s=2, last_token_s=3, elapsed_s=4, input_tps=3968, decode_tps=1,
+                     first_packet_tokens=1, prefix_hits=0, prefix_queries=0,
+                     drafts=0, offered=0, accepted=0, by_position=[])
+        with TemporaryDirectory() as d, patch.object(runner, "RESULTS", Path(d)), \
+                patch.object(runner, "running_requests", return_value=0), \
+                patch.object(runner, "run_case", return_value={"answer_ok": True}), \
+                patch.object(runner, "encode", side_effect=encode), \
+                patch.object(stream, "measure", return_value=(trace, stats)) as measure, \
+                patch.object(sys, "argv", cmd), redirect_stdout(io.StringIO()):
+            stream.main()
+            self.assertEqual(measure.call_args.kwargs["expected"], "625814,381729,946213")
+            file, = Path(d).iterdir()
+            saved = json.loads(file.read_text())
+            self.assertFalse(evaluate(saved, 0))
+            self.assertIn("7936 + 2 tokens", stream.compare_timings(saved, saved))
+            for invalid in (dict(finish="length"), dict(answer_ok=False)):
+                measure.return_value = dict(trace, **invalid), stats
+                with self.assertRaisesRegex(ValueError, "three codes"):
+                    stream.main()
+            self.assertEqual(list(Path(d).iterdir()), [file])
+        for args in [(4095, 256), (65280, 16), (262143, 32)]:
+            with self.assertRaises(ValueError):
+                stream.stream_case(*args, retrieval=True)
+
+    def test_prefix_page_edges(self):
+        for page in (256, 384, 640, 768, 1152, 1536, 2304):
+            for delta in (-1, 0, 1):
+                expected = page if delta <= 0 else 2 * page
+                self.assertEqual(stream._reusable_tokens(2 * page + delta, page), expected)
 
     def test_prefix_branches(self):
         def snapshots(hits):
@@ -259,7 +323,7 @@ class Framework(unittest.TestCase):
                 patch("urllib.request.build_opener", return_value=object()):
             salts, primes = [], []
             with patch.object(stream, "snapshot", side_effect=snapshots(expected)):
-                summary = stream.check_branches(7936, 32, 0)
+                summary = stream.check_branches(7936, 32, 0, page_size=1152)
             self.assertEqual(summary["prefix_hits"], expected)
             self.assertGreater(summary["common_tokens"], 3968)
             a, b = salts[0], salts[3]
@@ -269,6 +333,16 @@ class Framework(unittest.TestCase):
             self.assertEqual(primes[0][1], primes[1][1])
             self.assertEqual(len(primes[0][1]), summary["common_tokens"])
             self.assertFalse(any(value in str(summary) for value in salts))
+            # These hits meet the loose range check but violate whole-page
+            # accounting or miss a reusable page on an identical prompt.
+            for pos, invalid in ((1, 6911), (1, 5760), (2, 3455), (5, 3457)):
+                salts = []
+                hits = expected.copy()
+                hits[pos] = invalid
+                with patch.object(stream, "snapshot", side_effect=snapshots(hits)), self.assertRaisesRegex(
+                    ValueError, "reused"
+                ):
+                    stream.check_branches(7936, 32, 0, page_size=1152)
             for pos, invalid in ((0, 1152), (1, 3456), (2, 0), (2, 4608), (3, 1152), (4, 3456), (5, 7936)):
                 salts = []
                 hits = expected.copy()

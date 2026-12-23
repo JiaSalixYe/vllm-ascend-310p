@@ -85,7 +85,7 @@ def evaluate(report, atol):
     if suite == "stream":
         # Only the streaming client accepts a custom length. It verifies
         # strict equality across repeats before saving one copy of the IDs.
-        plan = [stream_case(report["prompt"], report["output"])]
+        plan = [stream_case(report["prompt"], report["output"], retrieval=report.get("retrieval", False))]
     else:
         plan = cases(suite, report.get("reasoning_effort", "off"))
     rows = report["rows"]

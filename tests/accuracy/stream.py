@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from . import __main__ as runner
 from .cases import SHORT, build, cases, digest, stream_case
-from .checks import check_choice, checked_ids, compare_rows, repetition, validate
+from .checks import check_choice, checked_ids, compare_rows, grade, repetition, validate
 
 
 def counters(lines):
@@ -81,7 +81,8 @@ def delta(before, after, k, output):
                 prefix_hits=diff["prefix_cache_hits"], prefix_queries=diff["prefix_cache_queries"])
 
 
-def read_stream(lines, prompt, budget, start):
+def read_stream(lines, prompt, budget, start, *, expected=None):
+    text = []
     ids, top, packets = [], [], []
     usage = reason = None
     for line in lines:
@@ -100,6 +101,8 @@ def read_stream(lines, prompt, budget, start):
             raise ValueError("Unexpected extra or late completion in stream")
         for choice in choices:
             check_choice(choice, prompt)
+            if expected is not None:
+                text.append(choice.get("text") or "")
             tokens = choice.get("token_ids") or []
             if tokens:
                 scores = choice["logprobs"]["top_logprobs"]
@@ -118,6 +121,9 @@ def read_stream(lines, prompt, budget, start):
     row = dict(name="stream", input=len(prompt), budget=budget, prompt_sha256=digest(prompt),
                ids=ids, top=top, finish=reason, output_sha256=digest(ids), answer_ok=True,
                format_ok=None, max_repeat_32=repetition(ids))
+    if expected is not None:
+        row["name"] = "stream-multi"
+        row["answer_ok"], row["format_ok"] = grade("".join(text), expected, "multi")
     validate(row)
     ttft, first = packets[0]
     last_token = packets[-1][0]
@@ -147,7 +153,12 @@ def _prime_prefix(prompt, salt):
         raise ValueError("Incomplete prefix priming request")
 
 
-def check_branches(length, budget, k):
+def _reusable_tokens(length, page_size):
+    # Even an exact multiple needs at least one live token for the logits.
+    return (length - 1) // page_size * page_size
+
+
+def check_branches(length, budget, k, *, page_size=None):
     """Two independent cache namespaces, two different answers per namespace."""
     prompts = [replace(c, tokens=length, output=min(budget, 48)) for c in cases("mixed-digits")[1:3]]
     ids = [build(c, runner.encode)[0] for c in prompts]
@@ -176,6 +187,10 @@ def check_branches(length, budget, k):
             valid_hit = common < hit < length
         else:
             valid_hit = 0 < hit <= common
+        if page_size is not None:
+            valid_hit = valid_hit and hit % page_size == 0
+            if phase == 1:
+                valid_hit = valid_hit and hit == _reusable_tokens(length, page_size)
         if not 0 < stats["prefix_queries"] <= length or not valid_hit:
             raise ValueError(f"Branch {step + 1} reused {hit} tokens with {common} in common")
         ref = baseline.setdefault(case_id, row)
@@ -185,7 +200,7 @@ def check_branches(length, budget, k):
     return dict(common_tokens=common, prefix_hits=hits)
 
 
-def measure(prompt, budget, k, *, cache_salt=None):
+def measure(prompt, budget, k, *, cache_salt=None, expected=None):
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}), runner.NoRedirect())
     base = "http://127.0.0.1:8000/"
     payload = dict(model="qwen4", prompt=prompt, max_tokens=budget, temperature=0, seed=310,
@@ -198,7 +213,7 @@ def measure(prompt, budget, k, *, cache_salt=None):
     before = snapshot(client)
     start = time.monotonic()
     with client.open(request, timeout=1800) as response:
-        row, times = read_stream(response, prompt, budget, start)
+        row, times = read_stream(response, prompt, budget, start, expected=expected)
     stats = delta(before, snapshot(client), k, len(row["ids"]))
     return row, {**times, **stats}
 
@@ -208,6 +223,8 @@ def _timing_groups(report):
     if report["suite"] != "stream" or not isinstance(report.get("runs"), list) or not report["runs"]:
         raise ValueError("Timings require reports from tests.accuracy.stream --save")
     prompt, output = report["prompt"], report["output"]
+    if report.get("retrieval"):
+        output = len(report["rows"][0]["ids"])
     runs = report["runs"]
     for run in runs:
         if not {"last_token_s", "elapsed_s", "first_packet_tokens"}.issubset(run):
@@ -236,7 +253,8 @@ def compare_timings(baseline, candidate):
     a, b = _timing_groups(baseline), _timing_groups(candidate)
     if a.keys() != b.keys() or len(baseline["runs"]) != len(candidate["runs"]):
         raise ValueError("Use the same cache mode and number of measured requests")
-    lines = [f"Stream {baseline['prompt']} + {baseline['output']} tokens, "
+    output = len(baseline["rows"][0]["ids"])
+    lines = [f"Stream {baseline['prompt']} + {output} tokens, "
              f"K={baseline['k']} -> K={candidate['k']}"]
     for name, runs in a.items():
         other = b[name]
@@ -269,21 +287,27 @@ def main():
     parser.add_argument("--prompt", type=int, default=7936)
     parser.add_argument("--output", type=int, default=256)
     parser.add_argument("--repeat", type=int, default=3)
+    parser.add_argument("--retrieval", action="store_true",
+                        help="Find three codes in a long chat prompt and time a naturally stopped answer")
     parser.add_argument("--prefix-cache", action="store_true",
                         help="Require a cold first request and actual cache hits on every repeat")
+    parser.add_argument("--prefix-page-size", type=int,
+                        help="Require the maximal whole-page hit for each repeated prompt (tokens per page)")
     parser.add_argument("--prefix-branches", action="store_true",
                         help="Also check shared prefixes with different answers and cache salts")
     parser.add_argument("--save", action="store_true", help="Save one validated trace for offline comparison")
     args = parser.parse_args()
+    if args.prefix_page_size is not None and (not args.prefix_cache or not 0 < args.prefix_page_size < args.prompt):
+        parser.error("--prefix-page-size needs --prefix-cache and a positive page size below the prompt length")
     if args.prefix_branches and (not args.prefix_cache or args.prompt < 4096 or args.output < 8):
         parser.error("--prefix-branches needs --prefix-cache, --prompt >= 4096 and --output >= 8")
     if args.repeat < 1 + int(args.prefix_cache):
         parser.error("Need at least one request, or two with --prefix-cache")
     try:
-        case = stream_case(args.prompt, args.output)
+        case = stream_case(args.prompt, args.output, retrieval=args.retrieval)
     except ValueError as exc:
         parser.error(str(exc))
-    prompt, _ = build(case, runner.encode)
+    prompt, answer = build(case, runner.encode)
     if runner.running_requests() or not runner.run_case(SHORT[0])["answer_ok"]:
         raise ValueError("Need an idle server and a successful warmup")
     ref, rates = None, []
@@ -291,17 +315,25 @@ def main():
     # cache, depend on it being empty, or include the salt in any report.
     salt = secrets.token_urlsafe(32) if args.prefix_cache else None
     for i in range(args.repeat):
-        row, stats = measure(prompt, args.output, args.k, cache_salt=salt)
+        row, stats = measure(prompt, args.output, args.k, cache_salt=salt, expected=answer or None)
+        if args.retrieval:
+            if row["finish"] != "stop" or not row["answer_ok"]:
+                raise ValueError("Retrieval must stop naturally after returning all three codes in order")
+            stats["format_ok"] = row["format_ok"]
         print(json.dumps(dict(run=i+1, k=args.k, prompt=len(prompt), output=len(row["ids"]),
                               prompt_sha256=row["prompt_sha256"], output_sha256=row["output_sha256"],
                               **stats), allow_nan=False), flush=True)
-        if len(row["ids"]) != args.output or stats["decode_tps"] is None:
+        if (not args.retrieval and len(row["ids"]) != args.output) or stats["decode_tps"] is None:
             raise ValueError("Need equal output lengths with multiple decode packets")
         hits = stats["prefix_hits"]
         if args.prefix_cache:
             if (not 0 < stats["prefix_queries"] <= len(prompt) or not 0 <= hits < len(prompt)
                     or bool(hits) != (i > 0)):
                 raise ValueError("Expected one cold request followed by prefix cache hits")
+            if args.prefix_page_size is not None and i:
+                expected = _reusable_tokens(len(prompt), args.prefix_page_size)
+                if hits != expected:
+                    raise ValueError(f"Expected {expected} cached tokens in whole pages, observed {hits}")
         elif hits:
             raise ValueError("Unexpected prefix cache hit. Disable caching or use --prefix-cache")
         if row["max_repeat_32"] >= 4:
@@ -318,8 +350,10 @@ def main():
             summary[f"cold_{name}_s"] = cold
             summary[f"warm_median_{name}_s"] = warm
             summary[f"{name}_reduction_pct"] = 100 * (cold - warm) / cold
+        if args.prefix_page_size is not None:
+            summary["prefix_page_size"] = args.prefix_page_size
         if args.prefix_branches:
-            summary["branches"] = check_branches(args.prompt, args.output, args.k)
+            summary["branches"] = check_branches(args.prompt, args.output, args.k, page_size=args.prefix_page_size)
     else:
         summary = {"median": {key: median(r[key] for r in rates)
                               for key in ("ttft_s", "last_token_s", "elapsed_s", "input_tps", "decode_tps")}}
@@ -328,6 +362,8 @@ def main():
         target = runner.RESULTS / f"stream-k{args.k}-{uuid4().hex}.json"
         report = dict(schema=2, suite="stream", profile="stream", k=args.k,
                       prompt=args.prompt, output=args.output, rows=[ref], runs=rates, **summary)
+        if args.retrieval:
+            report["retrieval"] = True
         with target.open("x") as f:
             json.dump(report, f, allow_nan=False)
         summary["report"] = target.name
