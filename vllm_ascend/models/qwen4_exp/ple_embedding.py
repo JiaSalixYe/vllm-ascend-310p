@@ -36,9 +36,10 @@ GIB = 1 << 30
 
 
 class _DecodeRows:
-    """Read small 310P batches from the same BF16 mappings as the bulk loader."""
+    """Read small 310P batches and optionally hint the bulk loader reads."""
 
-    def __init__(self, checkpoint, prefetch):
+    def __init__(self, checkpoint, prefetch, *, bulk=False):
+        self.bulk = bulk
         self.views = [None] * len(checkpoint.shards)
         self.hints = None
         self.files = {}
@@ -77,6 +78,16 @@ class _DecodeRows:
     def close(self):
         self.views.clear()
         self._disable_hints()
+
+    def hint_rows(self, shard, rows):
+        # Each hint covers a requested row only. Do not fetch the intervening
+        # bytes between sparse hits, which may be gigabytes apart.
+        fd, base = self.hints[shard]
+        try:
+            for row in np.unique(rows).tolist():
+                os.posix_fadvise(fd, base + row * self.row_bytes, self.row_bytes, os.POSIX_FADV_WILLNEED)
+        except OSError:
+            self._disable_hints()
 
     def read(self, checkpoint, ids, vocab_start, vocab_end, dtype):
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
@@ -182,8 +193,20 @@ class PLECheckpoint:
             if handle is None:
                 handle = safe_open(path, framework="pt", device="cpu")
                 self._cpu_shard_files[path] = handle
-            rows = handle.get_tensor(key).index_select(0, flat[positions] - left)
-            output.index_copy_(0, positions, rows.to(dtype))
+            table = handle.get_tensor(key)
+            indices = flat[positions] - left
+            reader = self._decode_rows
+            if reader is None or not reader.bulk or reader.hints is None:
+                output.index_copy_(0, positions, table.index_select(0, indices).to(dtype))
+                continue
+            # Bound the outstanding work even on long prefill chunks. Hints
+            # never change the order, ownership or source of the copied rows.
+            for start in range(0, len(indices), 1024):
+                window = slice(start, start + 1024)
+                selected = indices[window]
+                if reader.hints is not None:
+                    reader.hint_rows(shard_id, selected.numpy())
+                output.index_copy_(0, positions[window], table.index_select(0, selected).to(dtype))
         return output.view(*ids.shape, self.width)
 
     def copy_rows(self, destination, start):
@@ -344,10 +367,12 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 raise ValueError("310P PLE requires a local BF16 safetensors table")
             self._cpu_checkpoint = PLECheckpoint(vllm_config.model_config.model)
             lookup = os.getenv("QWEN4_PLE_LOOKUP", "prefetch")
-            if lookup not in ("legacy", "mapped", "prefetch"):
-                raise ValueError("QWEN4_PLE_LOOKUP must be legacy, mapped or prefetch")
+            if lookup not in ("legacy", "mapped", "prefetch", "window"):
+                raise ValueError("QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch or window")
             if lookup != "legacy":
-                self._cpu_checkpoint._decode_rows = _DecodeRows(self._cpu_checkpoint, lookup == "prefetch")
+                self._cpu_checkpoint._decode_rows = _DecodeRows(
+                    self._cpu_checkpoint, lookup in ("prefetch", "window"), bulk=lookup == "window"
+                )
             self.ple_external_checkpoint_names = self._cpu_checkpoint.weight_names
 
         if self._shared is not None and self._quantized:

@@ -46,8 +46,8 @@ ple_indices=${QWEN4_PLE_INDICES-exact}
   { echo "QWEN4_PLE_INDICES must be checkpoint or exact" >&2; exit 2; }
 ple_lookup=${QWEN4_PLE_LOOKUP-prefetch}
 case "$ple_lookup" in
-  legacy|mapped|prefetch) ;;
-  *) echo "QWEN4_PLE_LOOKUP must be legacy, mapped or prefetch" >&2; exit 2 ;;
+  legacy|mapped|prefetch|window) ;;
+  *) echo "QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch or window" >&2; exit 2 ;;
 esac
 qsa_metadata=${QWEN4_QSA_METADATA-native}
 [[ $qsa_metadata == native || ( $qsa_metadata == device && $path == generic ) ]] ||

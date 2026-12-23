@@ -1065,6 +1065,34 @@ class PrecisionTest(unittest.TestCase):
                 self.assertFalse(reader.views)
                 self.assertFalse(reader.files)
 
+            # More than one window per shard. Include duplicate rows, guard
+            # positions, non-contiguous IDs, and two tensors in one file.
+            bulk = ids[:1].repeat(1200, 1).t()
+            for dtype in (torch.float16, torch.bfloat16, torch.float32):
+                for start, end in ((0, 35), (12, 27), (35, 36)):
+                    table._decode_rows = None
+                    expected = lookup(table, bulk, start, end, dtype)
+                    reader = ops["_DecodeRows"](table, True, bulk=True)
+                    try:
+                        table._decode_rows = reader
+                        with patch.object(reader, "hint_rows", wraps=reader.hint_rows) as hints:
+                            self.assertTrue(torch.equal(lookup(table, bulk, start, end, dtype), expected))
+                        if reader.hints is not None:
+                            self.assertEqual(bool(hints.call_count), start < 35)
+                            self.assertTrue(all(len(c.args[1]) <= 1024 for c in hints.call_args_list))
+                            if start == 0:
+                                files = list(reader.files.values())
+                                effects = [None, OSError("unsupported")]
+                                with patch.object(os, "posix_fadvise", side_effect=effects) as advise:
+                                    self.assertTrue(torch.equal(lookup(table, bulk, start, end, dtype), expected))
+                                self.assertEqual(advise.call_count, 2)
+                                self.assertIsNone(reader.hints)
+                                self.assertTrue(all(f.closed for f in files))
+                                self.assertTrue(torch.equal(lookup(table, bulk, start, end, dtype), expected))
+                    finally:
+                        reader.close()
+                        table._decode_rows = None
+
     def test_ple_index_weights(self):
         ops = helpers("../models/qwen4_exp/model.py", "_exact_ple_indices", "_check_loaded_ple_indices")
         restore, check = ops["_exact_ple_indices"], ops["_check_loaded_ple_indices"]

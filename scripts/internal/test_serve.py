@@ -111,7 +111,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             assert opts.count("QWEN4_PLE_INDICES=exact") == 1 and "QWEN4_PATH=" + selected in opts
             assert opts == run(model, route=selected, PLE_INDICES="exact")
             assert opts.count("QWEN4_PLE_LOOKUP=prefetch") == 1
-            for lookup in ("prefetch", "mapped", "legacy"):
+            for lookup in ("prefetch", "mapped", "legacy", "window"):
                 actual = run(model, route=selected, PLE_LOOKUP=lookup)
                 assert actual == opts.replace("QWEN4_PLE_LOOKUP=prefetch", "QWEN4_PLE_LOOKUP=" + lookup)
             legacy = run(model, route=selected, PLE_INDICES="checkpoint", error="rounded PLE indices")
