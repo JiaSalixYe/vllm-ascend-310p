@@ -188,6 +188,8 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         run(model, MAX_NUM_BATCHED_TOKENS="2", MTP_K="2", status=2)
         assert "QWEN4_PATH=tp2" in run(model, MTP_K="1")
         run(model, route="generic", QSA="invalid", status=2)
+        assert "QWEN4_QSA=pipe " in run(model, route="generic", QSA="pipe")
+        assert "QWEN4_QSA=" not in run(model, route="tp2", QSA="pipe")
         assert "QWEN4_QSA=local " in run(model, route="generic", QSA="local")
         assert "QWEN4_QSA=" not in run(model, route="tp2", QSA="local")
         for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):

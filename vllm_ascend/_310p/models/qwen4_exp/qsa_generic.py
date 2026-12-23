@@ -12,7 +12,8 @@ from . import flat_kv, qsa_fallback
 
 _SCORE_ROWS = 32
 _READ_ROWS = 4
-_SHARE = os.environ.get("QWEN4_QSA", "auto") == "auto"
+_MODE = os.environ.get("QWEN4_QSA", "auto")
+_SHARE = _MODE in ("auto", "pipe")
 # Limit the size of both the score matrix and the group-ID exchange.
 _BATCH_ROWS = 128
 _MAX_BATCH_COLS = 16384
@@ -120,8 +121,55 @@ def _tiles(index_query, keys, positions, logical, columns, lanes, budget, first,
             yield i, j, pos, ids, valid
 
 
+def _pipe_layout(query, output, k, v, rows, length, budget):
+    # The installed kernel consumes 32 rows, eight query heads and one KV
+    # head with 256 channels. Never narrow a history to make it eligible.
+    return (budget == 2048 and 128 <= rows <= length - budget and rows % 32 == 0
+            and length <= 65536 and length % 32 == 0
+            and query.ndim == 3 and query.shape[1] in (1, 2, 4, 8) and query.shape[2] == 256
+            and k.shape == v.shape and k.shape[1:] == (1, 256)
+            and output.shape[0] == query.shape[0] and output.numel() == query.numel()
+            and query.dtype == output.dtype == k.dtype == v.dtype == torch.float16
+            and query.device == output.device == k.device == v.device)
+
+
+def _pack_live_kv(k, v, slots, length):
+    """Gather only this request's live pages, without assuming page IDs are contiguous."""
+    from .prefill import pack_pages
+
+    return tuple(pack_pages(x.index_select(0, slots[:length]), length) for x in (k, v))
+
+
+def _pipe_rows(query, output, packed, positions, ids, valid, scale):
+    """Feed fixed 32-row tiles to the existing 8-head kernel. Pad independent heads only."""
+    from . import prefill
+
+    keys, values = packed
+    heads = query.shape[1]
+    for start in range(0, len(query), 32):
+        tile = slice(start, start + 32)
+        q = query[tile]
+        # The raw group is masked when a row completes its fourth token.
+        # Always address the current group, even if the next group is absent.
+        # TopK indices are bounded by the number of complete live groups.
+        # Bound even a masked tail before passing raw addresses to AscendC.
+        chosen = (ids[tile, :2048:4] // 4).clamp(0, len(keys) - 1).int()
+        tail = (positions[tile] // 4).clamp(0, len(keys) - 1).int()
+        groups = prefill.group_table(chosen, tail)
+        if heads < 8:
+            q = torch.nn.functional.pad(q, (0, 0, 0, 8 - heads))
+        q = (q.reshape(256, 256) * scale).contiguous()
+        scores = prefill.sparse_qk(q, keys, groups)[:, :, :2051].contiguous().float()
+        scores.masked_fill_(~valid[tile, None, :], -math.inf)
+        probs = scores.softmax(dim=-1).to(q.dtype)
+        padded = torch.nn.functional.pad(probs, (0, 13)).contiguous()
+        result = q.new_empty(32, 8, 256)
+        prefill.apply_pv("pipe53", padded, values, groups, result)
+        output[tile].copy_(result[:, :heads].reshape_as(output[tile]))
+
+
 def _prefill(query, output, cache, table, index_query, groups, group_table, positions, logical,
-             first, stop, ratio, budget, scale):
+             first, stop, ratio, budget, scale, *, pipe=False):
     # Keep decode, short tails and unfamiliar layouts on the reference path.
     if stop - first < qsa_fallback._SPARSE_ROWS_PER_TILE or ratio != 4 or budget % ratio:
         return False
@@ -142,6 +190,10 @@ def _prefill(query, output, cache, table, index_query, groups, group_table, posi
     page = cache[0].shape[1]
     pages = table[:(length + page - 1) // page].long()
     slots = (pages[:, None] * pitch + torch.arange(page, device=query.device)).flatten()
+    packed = None
+    if (pipe and query.device.type == "npu" and _pipe_layout(query, output, k, v, stop - first, length, budget)
+            and not torch.npu.is_current_stream_capturing()):
+        packed = _pack_live_kv(k, v, slots, length)
     count = length // ratio
     page = groups.shape[1]
     group_pages = group_table[:(count + page - 1) // page].long()
@@ -153,6 +205,10 @@ def _prefill(query, output, cache, table, index_query, groups, group_table, posi
     for start, end, pos, ids, valid in _tiles(
         index_query, keys, positions, logical, columns, lanes, budget, first, stop
     ):
+        if packed is not None:
+            # All selected tiles are multiples of 32, including any rank-local suffix.
+            _pipe_rows(query[start:end], output[start:end], packed, pos, ids, valid, scale)
+            continue
         offsets = slots.index_select(0, torch.minimum(ids, pos[:, None]).flatten()).view_as(ids)
         # Bound temporary KV memory independently of scoring width and TP degree.
         for i in range(start, end, _READ_ROWS):
@@ -173,3 +229,8 @@ def _prefill(query, output, cache, table, index_query, groups, group_table, posi
 
 
 sparse_paged_qsa = partial(qsa_fallback.sparse_paged_qsa, prefill=_prefill)
+# Draft attention retains the generic reader. Both paths share the original
+# selector, causal mask and TP collectives, including partial-rank tails.
+target_paged_qsa = sparse_paged_qsa
+if _MODE == "pipe":
+    target_paged_qsa = partial(qsa_fallback.sparse_paged_qsa, prefill=partial(_prefill, pipe=True))

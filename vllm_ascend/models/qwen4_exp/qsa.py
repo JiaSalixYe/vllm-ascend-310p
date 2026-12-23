@@ -1550,7 +1550,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 return
             if self._long_qsa_310:
                 if self._use_reference_qsa:
-                    from vllm_ascend._310p.models.qwen4_exp.qsa_generic import sparse_paged_qsa
+                    from vllm_ascend._310p.models.qwen4_exp import qsa_generic
+
+                    sparse_paged_qsa = qsa_generic.sparse_paged_qsa if self.is_mtp_qsa else qsa_generic.target_paged_qsa
                 else:
                     from vllm_ascend._310p.models.qwen4_exp.qsa_long import sparse_paged_qsa
 

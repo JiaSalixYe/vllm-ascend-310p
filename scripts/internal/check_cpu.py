@@ -1732,6 +1732,65 @@ class QSATest(unittest.TestCase):
                     for got, want in zip(actual, zip(*ref)):
                         self.assertTrue(torch.equal(got, torch.cat(want)))
 
+    def test_generic_pipe_pages_and_bounds(self):
+        from qwen4_exp import flat_kv, qsa_generic as g
+
+        for page in (384, 640, 1152):
+            length = 4096
+            count = (length + page - 1) // page
+            table = torch.randperm(count) + 1
+            # Interleaved K and V. Poison every byte of the unused null page.
+            cache = torch.randn(count + 1, 2, page, 1, 256).half()
+            cache[0].fill_(float("nan"))
+            (k, pitch), (v, _) = map(flat_kv.flat, cache.unbind(1))
+            slots = (table[:, None] * pitch + torch.arange(page)).flatten()
+            with patch.object(prefill, "pack_pages", side_effect=lambda x, n: x[:n]):
+                live = g._pack_live_kv(k, v, slots, length)
+            for index, tensor in enumerate(live):
+                expected = cache[table, index].flatten(0, 1)[:length]
+                self.assertTrue(torch.equal(tensor, expected))
+            for heads in (1, 2, 4, 8):
+                q = torch.empty(128, heads, 256, dtype=torch.float16)
+                self.assertTrue(g._pipe_layout(q, q, k, v, len(q), length, 2048))
+                for rows, total, budget in ((127, 4096, 2048), (129, 4096, 2048), (128, 4097, 2048),
+                                            (128, 2048, 2048), (128, 65568, 2048), (128, 4096, 1024)):
+                    self.assertFalse(g._pipe_layout(q, q, k, v, rows, total, budget))
+                self.assertFalse(g._pipe_layout(q, q, k.float(), v, len(q), length, 2048))
+
+    def test_generic_pipe_causal_groups(self):
+        from qwen4_exp import qsa_generic as g
+
+        pos = torch.arange(4064, 4096)
+        visible = (pos + 1) // 4
+        best = visible[:, None] - torch.arange(1, 513)
+        ids, valid = g._expand(best, visible, pos, torch.arange(4))
+        packed = (torch.empty(1024), torch.empty(1024))
+
+        def scores(q, keys, groups):
+            self.assertIs(keys, packed[0])
+            self.assertEqual(tuple(q.shape), (256, 256))
+            self.assertTrue(torch.equal(q.view(32, 8, 256)[:, :heads], query * 0.0625))
+            self.assertFalse(q.view(32, 8, 256)[:, heads:].any())
+            self.assertTrue(torch.equal(groups[:, :512], best.int()))
+            self.assertTrue(torch.equal(groups[:, 512], (pos // 4).int()))
+            self.assertTrue(((groups >= 0) & (groups < len(keys))).all())
+            return torch.zeros(32, 8, 2064, dtype=q.dtype)
+
+        def pv(mode, probs, values, groups, out):
+            self.assertIs(values, packed[1])
+            self.assertEqual(mode, "pipe53")
+            self.assertEqual(tuple(probs.shape), (32, 8, 2064))
+            self.assertTrue(torch.equal(probs[:, :, :2051] > 0, valid[:, None, :].expand(-1, 8, -1)))
+            self.assertFalse(probs[:, :, 2051:].any())
+            out.copy_(torch.arange(8).view(1, 8, 1))
+
+        for heads in (1, 2, 4, 8):
+            query = torch.randn(32, heads, 256).half()
+            output = torch.empty_like(query)
+            with patch.object(prefill, "sparse_qk", scores), patch.object(prefill, "apply_pv", pv):
+                g._pipe_rows(query, output, packed, pos, ids, valid, 0.0625)
+            self.assertTrue(torch.equal(output, torch.arange(heads).view(1, heads, 1).expand_as(output)))
+
     def test_generic_tp_selection(self):
         """Simulate each rank with non-aligned request tails and both scoring tile sizes."""
         from qwen4_exp import qsa_generic as g

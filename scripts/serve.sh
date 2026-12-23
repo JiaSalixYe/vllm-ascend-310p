@@ -134,8 +134,8 @@ if [[ $path == tp2 && $tp == 2 ]]; then
 elif [[ $path == generic ]]; then
   qsa=${QWEN4_QSA-auto}
   case "$qsa" in
-    auto|local) ;;
-    *) echo "QWEN4_QSA must be auto or local" >&2; exit 2 ;;
+    auto|local|pipe) ;;
+    *) echo "QWEN4_QSA must be auto, local or pipe" >&2; exit 2 ;;
   esac
   prefill=${QWEN4_PREFILL-generic}
   case "$prefill" in
