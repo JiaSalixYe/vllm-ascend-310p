@@ -17,7 +17,7 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 | x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
 | [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
 | [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | Release image tested in an ARM64 VM without NPUs. Inference on ARM hardware remains unverified |
-| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Tested K=3 with target and draft graph replay and four concurrent requests on generic TP2, x86-64 |
+| [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Generic TP2 on x86-64 with K=1, separate 64K and four-request runs. An earlier revision also tested K=3 |
 
 ### Quick start
 
@@ -38,24 +38,27 @@ From the repository root in a second terminal, run `python3 scripts/smoke.py` an
 
 Repeat preparation after upgrading. The generic path defaults to 9,216 tokens per request, 256 tokens per scheduling step and one sequence. [Configure context, prefill and concurrency](docs/deployment.md#scheduling) with environment variables. Multi-request batches run in eager mode. Optional [P101 kernels](docs/deployment.md#选择运行模式) require dedicated TP2 on the default image and additional CANN sources.
 
-Both paths now [restore PLE lookup indices and prefetch small batches](docs/deployment.md#ple-indices) by default. The pinned W8A8 checkpoint lost precision in 34 of 35 integers. Each worker reconstructs and checks them at startup using the existing model configuration. No extra weights are needed. Outputs and first-request disk reads can change. To disable prefetching while keeping exact indices, use `QWEN4_PLE_LOOKUP=mapped`. Use `QWEN4_PLE_INDICES=checkpoint QWEN4_PLE_LOOKUP=legacy` only to reproduce the previous lookup behavior.
+Both paths now [restore PLE lookup indices and prefetch small batches](docs/deployment.md#ple-indices) by default. The pinned W8A8 checkpoint lost precision in 34 of 35 integers. Each worker reconstructs and checks them at startup using the existing model configuration. No extra weights are needed. Outputs and first-request disk reads can change. To prefetch rows for long prompts as well, set `QWEN4_PLE_LOOKUP=window`. To disable prefetching while keeping exact indices, use `QWEN4_PLE_LOOKUP=mapped`. Use `QWEN4_PLE_INDICES=checkpoint QWEN4_PLE_LOOKUP=legacy` only to reproduce the previous lookup behavior.
 
 The generic path defaults to MTP K=1. To try two draft tokens, prepend `QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2` to the serve command. [K=2 through 7](docs/deployment.md#解码模式) are experimental. Measure with your own prompts since extra drafts cost compute. You can [test inter-chip communication](docs/deployment.md#单独检查多芯通信) before loading the model.
 
-The generic path also has experimental [expert parallelism](docs/deployment.md#generic-ep) and [prefix caching](docs/deployment.md#generic-prefix). Both are off by default. Leave EP off for accuracy comparisons. Prefix reuse still needs hardware validation. EP defaults to `graph` and cannot run with MTP in this release.
+The generic path also has experimental [expert parallelism](docs/deployment.md#generic-ep) and [prefix caching](docs/deployment.md#generic-prefix). Both are off by default. Leave EP off for accuracy comparisons. On two 310P3 chips we checked [prefix reuse](docs/performance.md#prefix-validation) with Eager, ACLGraph and ACLGraph with MTP K=1. EP defaults to `graph` and cannot run with MTP in this release.
+
+To [accelerate the generic path](docs/deployment.md#generic-fast), run `QWEN4_GENERIC_FAST=1 ./scripts/serve.sh "$MODEL_DIR"`. This selects the generic path, keeps its default 9,216-token context and uses a 2,048-token prefill budget. Explicit settings take precedence. Two chips still use the dedicated path by default.
 
 ### Measurements and limitations
 
-[December 23 TP2 results](docs/performance.md#release-ab) · [Tested code `efad15660`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/efad156609c9fb2e1ea464f21ed9c7effca61716)
+[December 23 paired results](docs/performance.md#generic-pipe) · Local test revision `7a86bc3605` · [Public baseline](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/33df518625b80134be935a2998449b7623ea6ca5)
 
-On the default image with target ACLGraph, MTP K=1 and one stream, both paths returned identical token IDs and top-5 log probabilities across 92 requests. Both answered all 66 distinct integer questions correctly and retrieved all three codes at 16K and 64K, adding two spaces to the requested format.
+One Atlas 300I Duo with two 310P3 chips, x86-64, main image, target ACLGraph, MTP K=1, one stream and no prefix caching. Both generic runs used a 2,048-token prefill budget, a single sequence and a 64K context. The dedicated run kept the default P96 configuration.
 
 | Path | Natural text decode | 8K fixed continuation decode | 64K retrieval TTFT |
 |---|---:|---:|---:|
-| Dedicated TP2 | 27.57 tokens/s | 30.10 tokens/s | 50.55 s |
-| Generic TP2 | 24.76 tokens/s | 27.26 tokens/s | 114.44 s |
+| Dedicated TP2, local run | 27.66 tokens/s | 29.96 tokens/s | 50.90 s |
+| Generic TP2, public baseline | 24.91 tokens/s | 27.29 tokens/s | 111.53 s |
+| Generic TP2, fast preset | 29.10 tokens/s | 32.27 tokens/s | 79.06 s |
 
-The 8K continuation showed lower MTP acceptance and a slower first request than the previous public version. See the [full comparison and test settings](docs/performance.md). This run stopped at 64K. The [256K result](docs/performance.md#generic-256k) comes from an earlier revision.
+The generic preset improved 8K decode throughput by 18.25% and reduced 64K TTFT by 29.12%. Token IDs, top-5 log probabilities and stop reasons matched the baseline for all 92 requests. The 16K and 64K answers contained all three codes in order with two extra spaces. The [256K result](docs/performance.md#generic-256k) comes from an earlier revision. This run did not cover ARM hardware or inference on four or more chips.
 
 Use the chat template for questions. An 8K raw completion repeated its answer. Shutdown can still log `EngineDeadError`. Check that the devices have been released.
 
