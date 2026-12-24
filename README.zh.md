@@ -48,7 +48,15 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ### 实测与限制
 
-[12 月 23 日同配置对照](docs/performance.md#generic-pipe) · 本地测试版本 `7a86bc3605` · [公开基线](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/33df518625b80134be935a2998449b7623ea6ca5)
+#### 12 月 25 日 · 可选的 GDN 尾段融合
+
+升级后请重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。通用路径可用 [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) 开启融合，默认关闭。专用 TP2 沿用原计算路径。
+
+双 310P3 在 [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266) 上对比开关，103 token 单请求首包从 0.435 秒降至 0.349 秒，四条 52 token 请求的平均首包从 0.862 秒降至 0.463 秒。两条路径共 103 对请求的输出一致。专用 TP2 的 Decode 比上一公开版低 0.57%～1.82%。[完整对照与已知精度问题](docs/performance.md#gdn-tail)
+
+#### 历史结果
+
+[12 月 23 日同配置对照](docs/performance.md#generic-pipe) · [`7a86bc360`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/7a86bc3605fd46c2f2a3122aed3ba73bbab13b7c) · [公开基线](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/33df518625b80134be935a2998449b7623ea6ca5)
 
 一张 Atlas 300I Duo，双 310P3，x86-64，主镜像，目标模型 ACLGraph、MTP K=1、单流，未开前缀缓存。通用两组都用 2,048 分块、单序列、64K 总长度。专用组保留默认 P96。
 

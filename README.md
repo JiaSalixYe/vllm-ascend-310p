@@ -48,7 +48,15 @@ To [accelerate the generic path](docs/deployment.md#generic-fast), run `QWEN4_GE
 
 ### Measurements and limitations
 
-[December 23 paired results](docs/performance.md#generic-pipe) · Local test revision `7a86bc3605` · [Public baseline](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/33df518625b80134be935a2998449b7623ea6ca5)
+#### December 25 · Optional GDN tail fusion
+
+Run `./scripts/prepare.sh "$MODEL_DIR"` again after upgrading. The generic path supports [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail). It defaults to off. Dedicated TP2 keeps its existing computation.
+
+On two 310P3 chips at [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266), enabling fusion reduced time to first token from 0.435 s to 0.349 s for a 103-token prompt and from 0.862 s to 0.463 s on average for four concurrent 52-token prompts. Outputs matched across all 103 request pairs on the two paths. Dedicated TP2 decode throughput was 0.57%–1.82% lower than in the previous public revision. [Full comparison and known accuracy issues](docs/performance.md#gdn-tail)
+
+#### Earlier results
+
+[December 23 paired results](docs/performance.md#generic-pipe) · [`7a86bc360`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/7a86bc3605fd46c2f2a3122aed3ba73bbab13b7c) · [Public baseline](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/33df518625b80134be935a2998449b7623ea6ca5)
 
 One Atlas 300I Duo with two 310P3 chips, x86-64, main image, target ACLGraph, MTP K=1, one stream and no prefix caching. Both generic runs used a 2,048-token prefill budget, a single sequence and a 64K context. The dedicated run kept the default P96 configuration.
 
