@@ -26,6 +26,8 @@ git pull --ff-only
 ./scripts/serve.sh "$MODEL_DIR" --check
 ```
 
+本版新增 `hc/steady.o`。两套镜像共用相同的产物校验流程，专用 TP2 升级时也需重新执行准备脚本。缺少这个文件时请重新构建，不要创建空文件或跳过校验。
+
 先按[原有芯片数和调度配置](#scheduling)启动，保留默认 K=1、关闭 EP 和前缀缓存，核对[新的 PLE 索引](#ple-indices)和[问答结果](#验证接口与停止)。确认这组配置可用后，再单独改变一项。旧版输出可能随索引修复而变化。
 
 | 想测试的功能 | 启动时设置 | 注意事项 |
@@ -324,11 +326,11 @@ python3 -B scripts/internal/test_release.py "$MODEL_DIR"
 3. [构建脚本](../scripts/build.sh)用断网、只读、无 NPU 的容器生成增量文件。随后 [CPU 测试](../scripts/check_cpu.sh)验证选组、分页和缓存逻辑，最后 `scripts/serve.sh "$MODEL_DIR" --check` 检查挂载输入。
 4. 正式启动前，脚本也会先用普通 Docker 运行时挂载文件，复查 Python 包路径与容器内的产物摘要。release 还会核对挂载前后的包入口摘要，并使用容器里的 Python 检查原生扩展文件名和 ELF 架构。预检按镜像中的插件声明加载五个注册入口，确认它们可以调用，成功时显示 `Release plugin entry points OK (5/5)`。预检不执行注册函数，也不测试 NPU 推理。通过后才调用 Ascend 运行时。挂载为只读，停止并删除临时容器后基础镜像和宿主模型目录保持原样。
 
-脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 6 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
+脚本在临时目录中校验 vLLM 原文件，应用 MTP 隐藏状态补丁，编译 6 个 HC 内核、2 个 GDN 内核和 7 个 Prefill 内核并核对二进制及元数据。校验通过后，默认镜像切换 `build/qwen4-current`，release 镜像单独切换 `build/qwen4-release`。不改镜像，不向宿主机安装算子。修改内核、切换分支或换机器后重新构建。执行期间请勿修改工作树。
 
 启动脚本只接受模型目录和可选的第二个参数 `--check`。拼写错误或多余参数会以状态码 2 退出。默认只提供模型目录会启动双芯服务。
 
-构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 Python 适配文件，并按 [kernels.sha256](../configs/kernels.sha256) 校验算子源码。构建输出按[主机架构](#主机架构)选择校验方法，文件范围见[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)，包括 14 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
+构建和启动前均按 [overlay.sha256](../configs/overlay.sha256) 校验挂载清单和 Python 适配文件，并按 [kernels.sha256](../configs/kernels.sha256) 校验算子源码。构建输出按[主机架构](#主机架构)选择校验方法，文件范围见[默认清单](../configs/artifacts.sha256)或 [release 清单](../configs/artifacts-release.sha256)，包括 15 个内核、2 份元数据、打补丁后的 `model.py` 和 4 个 HC Python 文件。校验失败时先检查源码版本和文件差异，再重新构建。
 
 可用 `python3 -B -m unittest scripts.internal.test_platform scripts.internal.test_source` 离线验证架构选择、源码获取、包查找、插件入口和产物校验。构建后可执行 `python3 scripts/internal/test_serve.py "$MODEL_DIR"`。测试在临时副本中模拟文件缺失和内容损坏，使用模拟的 Docker 命令，不占用设备。
 
@@ -542,7 +544,7 @@ export QWEN4_MAX_MODEL_LEN=9216 QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_
 例如在四芯上设置 32K 上下文、每轮 1,024 tokens、最多四条序列。在同一终端执行，已有镜像和权重时先按上文完成准备。
 
 ```bash
-unset QWEN4_GENERIC_FAST QWEN4_HC QWEN4_PATH QWEN4_PREFILL QWEN4_DEVICES QWEN4_NUM_GPU_BLOCKS QWEN4_MODE QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_HC QWEN4_PATH QWEN4_PREFILL QWEN4_DEVICES QWEN4_NUM_GPU_BLOCKS QWEN4_MODE QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 export QWEN4_TP=4
 export QWEN4_MAX_MODEL_LEN=32768
 export QWEN4_MAX_NUM_BATCHED_TOKENS=1024
@@ -617,9 +619,30 @@ python3 -B -m tests.accuracy run mixed-digits --profile generic --allow-inferenc
 - **恢复原配置**　最快的方式是新开终端，只保留模型和镜像变量。若只试过上面的命令，也可停服后执行下方清理再启动。TP2 在没有自定义调度参数时自动选择专用路径。
 
 ```bash
-unset QWEN4_GENERIC_FAST QWEN4_TP QWEN4_NUM_GPU_BLOCKS QWEN4_MAX_MODEL_LEN
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_TP QWEN4_NUM_GPU_BLOCKS QWEN4_MAX_MODEL_LEN
 unset QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_PREFIX_CACHING
 ```
+
+<a id="gdn-tail"></a>
+#### 可选的 GDN 尾段融合
+
+GDN 按 64 个 token 分块处理 Prefill。每条请求的最后一段可能只有 1～63 个 token。设置 `QWEN4_GDN_TAIL=1` 会把这段的逐步递推合成一次算子调用，保留每一步写回 FP16 的舍入顺序。完整块、Decode 和专用 TP2 的计算方式不变。输入长度是 64 的整数倍时，单个完整分块不会触发融合。
+
+默认关闭，单独开启 `QWEN4_GENERIC_FAST=1` 也不会开启它。请在新终端设置好模型目录和镜像，先按下方命令做预检。确认设备空闲后，去掉 `--check` 启动。
+
+```bash
+# 单并发
+QWEN4_GENERIC_FAST=1 QWEN4_BATCH_MODE=stable QWEN4_GDN_TAIL=1 \
+  ./scripts/serve.sh "$MODEL_DIR" --check
+
+# 四并发
+QWEN4_GENERIC_FAST=1 QWEN4_BATCH_MODE=replay QWEN4_MAX_NUM_SEQS=4 QWEN4_GDN_TAIL=1 \
+  ./scripts/serve.sh "$MODEL_DIR" --check
+```
+
+需要通用路径、`QWEN4_HC=fused` 和 `stable` 或 `replay` 批处理模式。上面两组命令均使用通用加速配置提供的融合 HC 和默认 K=1。每芯需有 4、8 或 16 个本地 V 头，Q/K 头数为其一半。图捕获期间或张量形状、类型、对齐不满足要求时保留原计算。多请求按各自的起止位置和状态处理。
+
+复测时保留相同分块和批处理参数，单独将 `QWEN4_GDN_TAIL` 改为 `0` 并重启。建议先做[无模型算子测试](../tests/accuracy/README.md#gdn-tail-device)，再用前面的四并发套件对照。长文测试可以用 65,319 个输入 token 和 217 个输出 token 的预算，给 64K 上下文保留 39 个 token 的尾段。该用例需要先把服务的 `QWEN4_MAX_MODEL_LEN` 设为 `65536`，并为 KV 缓存预留足够空间。
 
 <a id="generic-tp2-test"></a>
 #### 双芯通用路径实测配置
@@ -627,7 +650,7 @@ unset QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_PREFIX_CACHING
 上一次[PLE 修复前后对照](performance.md#release-ab)在通用路径上使用下方公共参数和 192 块缓存。另保留[两轮历史性能对照](performance.md#generic-results)的配置。先用默认镜像完成准备。在同一终端设置公共参数，然后按需要选择一组。缓存块数是本机实测值，换机器时建议先用 `QWEN4_NUM_GPU_BLOCKS=auto` 评估容量。
 
 ```bash
-unset QWEN4_GENERIC_FAST QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 export QWEN4_IMAGE=main QWEN4_TP=2 QWEN4_PATH=generic QWEN4_MODE=graph-mtp
 export QWEN4_MAX_NUM_BATCHED_TOKENS=1024 QWEN4_MAX_NUM_SEQS=4 QWEN4_HOST_MEMORY_GIB=16
 ```
@@ -658,7 +681,7 @@ export QWEN4_MAX_MODEL_LEN=262145 QWEN4_NUM_GPU_BLOCKS=240 QWEN4_QSA=local
 重置为双芯专用默认值时，先停止服务，在原终端执行以下命令。保留所选镜像。
 
 ```bash
-unset QWEN4_GENERIC_FAST QWEN4_HC QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES QWEN4_QSA QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_HC QWEN4_PATH QWEN4_TP QWEN4_MODE QWEN4_PREFILL QWEN4_DEVICES QWEN4_QSA QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_NUM_GPU_BLOCKS QWEN4_HOST_MEMORY_GIB
 ```
 
@@ -677,7 +700,7 @@ unset QWEN4_MAX_MODEL_LEN QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_
 
 ```bash
 # 仅检查本地文件。选用 release 版本时保留 QWEN4_IMAGE=release
-unset QWEN4_GENERIC_FAST QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 QWEN4_TP=2 QWEN4_PATH=generic scripts/serve.sh "$MODEL_DIR" --check
 ```
 
@@ -740,6 +763,7 @@ QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 QWEN4_MTP_ROUTER=rowwise s
 |`QWEN4_GDN_ALIGN`|`0`|`1` 让调度器尽量在 64 个 token 的边界结束中间 Prefill 分块，减少尾部逐行递推。`tail` 在此基础上尽量给最后一块留出至少 129 个 token。每步或每请求的有效上限低于 192 时，`tail` 退回 `1`。两种模式都保留 Decode 和草稿验证逻辑。|
 |`QWEN4_MTP_QSA`|`serial`|`batch` 适用于通用 `graph-mtp`。每组最多四行验证共用一次压缩键读取和索引打分，各行独立判断哪些位置可见。|
 |`QWEN4_QSA_METADATA`|`native`|`device` 仅适用于通用路径。在设备上计算每个 token 属于哪条请求，让同一批中的目标模型层复用缓存写入位置。草稿单独计算。单请求解码图按页刷新行号，每轮重新读取物理页表。重排请求时，原始键的环形缓存只传必需的页号。已在[双芯实测](performance.md#generic-pipe)中核对。设回 `native` 或取消变量即可恢复。|
+|`QWEN4_GDN_TAIL`|`0`|设为 `1` 试用[通用路径 GDN 尾段融合](#gdn-tail)。与控制调度分块的 `QWEN4_GDN_ALIGN` 分开设置。|
 |`QWEN4_BATCH_MODE`|`native`|`replay` 让短请求的并发校验与图回放保留相同的尾组位置。`stable` 减少更换 K 或合批时的舍入差异。它在 NPU 上调整 W8A8 专家投影的行数、共享专家门控的累加方式、PLE 点积的分组和 QSA 的 Softmax 宽度。会增加计算和临时显存。建议先用 `mtp-tail` 对照关闭 MTP 时的输出，再用 `concurrent` 和 `mtp-overlap` 比较短题与长文续写。|
 
 输入 5137 个 token、每步预算 1024 时，单独运行的 `1` 模式通常分成 5 × 1024 + 17。`tail` 改为 4 × 1024 + 896 + 145，避免最后 17 个 token 单独进入小批量专家投影。它只调整分块位置，不填充输入。原来只剩 1 个 token 的尾块保留原样，以便复用 Decode 路径。并发时可能把剩余预算不足的请求推迟到下一步，首个请求仍能推进。分块变化可能改变候选概率，不能保证所有请求逐位相同。
@@ -793,7 +817,7 @@ python3 -B -m tests.accuracy.stream --allow-inference --k 2 --prompt 7936 --outp
 以下以 TP8 为例。先按上方命令重置此前导出的调度变量。两芯主机也可运行 `--check`，它不测试设备可见性、PCIe 拓扑、HCCL 通信、内存容量或整模精度。
 
 ```bash
-unset QWEN4_GENERIC_FAST QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
+unset QWEN4_GENERIC_FAST QWEN4_GDN_TAIL QWEN4_HC QWEN4_PREFILL QWEN4_DEVICES QWEN4_MODE QWEN4_PATH QWEN4_MTP_K QWEN4_MTP_ROUTER QWEN4_MTP_QSA QWEN4_MTP_PREPARE QWEN4_MTP_ARGMAX QWEN4_MTP_DRAFT QWEN4_GDN_ALIGN QWEN4_BATCH_MODE QWEN4_EP QWEN4_PREFIX_CACHING QWEN4_QSA_METADATA QWEN4_PLE_INDICES QWEN4_PLE_LOOKUP
 QWEN4_TP=8 scripts/serve.sh "$MODEL_DIR" --check
 ```
 
