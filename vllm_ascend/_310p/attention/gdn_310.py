@@ -25,7 +25,7 @@ from vllm.v1.attention.backend import AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 
-from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
+from vllm_ascend._310p.models.qwen4_exp.execution import FUSED_GDN_TAIL, OPTIMIZED
 from vllm_ascend._310p.ops.fla.chunk_gated_delta_rule import chunk_gated_delta_rule_310
 from vllm_ascend._310p.ops.fla.fused_gdn_gating import fused_gdn_gating_pytorch
 from vllm_ascend._310p.ops.fla.gdn_310 import npu_recurrent_gated_delta_rule_310
@@ -388,6 +388,47 @@ class AscendGatedDeltaNetAttention310(GatedDeltaNetAttention):
         maybe_save_kv_layer_to_connector("", [])
 
 
+def _fused_gdn_tail(args, start, state):
+    """Use the Decode reduction order for a single incomplete block only."""
+    from vllm_ascend._310p.models.qwen4_exp import prefill
+    from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
+
+    if not prefill.GENERIC_HC:
+        return None
+
+    v = args["v"][:, start:]
+    n, heads = v.shape[1:3]
+    device = v.device
+    if (not 0 < n < 64 or start < 0 or start % 64 or heads not in (4, 8, 16)
+            or args["k"].shape[2] * 2 != heads or state.shape != (1, heads, 128, 128)
+            or device.type != "npu" or state.device != device
+            or any(args[key].device != device for key in ("q", "k", "g", "beta"))
+            or any(args[key].dtype != torch.float16 for key in ("q", "k", "v", "beta"))
+            or args["g"].dtype != torch.float32):
+        return None
+
+    # The last DMA reads whole blocks, including the remaining gate elements
+    # when a short fragment belongs to fewer than 16 local value heads.
+    def gates(key):
+        data = args[key][:, start:].contiguous().view(-1)
+        if data.numel() % 16 or data.data_ptr() % 32:
+            padded = data.new_zeros((data.numel() + 15) // 16 * 16)
+            padded[:data.numel()].copy_(data)
+            return padded
+        return data
+
+    q, k = (l2norm_310p(args[key][:, start:]).half().contiguous() for key in ("q", "k"))
+    initial = state.half().contiguous()
+    inputs = (q, k, v.contiguous(), gates("g"), gates("beta"), initial)
+    if any(t.data_ptr() % 32 for t in inputs):
+        return None
+    out = v.new_empty(v.shape)
+    final = torch.empty_like(initial)
+    control = prefill._control(device, n, heads)
+    prefill._kernel("steady")("steady", *inputs, control, out, final)
+    return out, final
+
+
 def _bounded_prefill(chunk, step, **args):
     """Finish incomplete WY blocks with the same FP16 checkpoints as Decode."""
     v, k = args["v"], args["k"]
@@ -438,6 +479,13 @@ def _bounded_prefill(chunk, step, **args):
             part[key] = x[:, :body].contiguous()
         y, state = chunk(**part)
         out.append(y)
+    # Preserve the native WY products and the checkpoint between body and
+    # tail. A full recursive prefill changes both, even with FP32 state.
+    if v.device.type == "npu" and not OPTIMIZED and FUSED_GDN_TAIL:
+        fused = _fused_gdn_tail(args, body, state)
+        if fused is not None:
+            tail, end = fused
+            return (torch.cat((*out, tail), dim=1) if body else tail), end
     # Reuse one private slot for the tail, leaving the caller's state untouched.
     scratch = args["initial_state"].new_zeros((3, *args["initial_state"].shape[1:]))
     scratch[1:2].copy_(state)

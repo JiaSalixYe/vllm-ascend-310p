@@ -134,6 +134,14 @@ case "$mtp_qsa" in
       { echo "Batched QSA verification requires generic graph-mtp" >&2; exit 2; } ;;
   *) echo "QWEN4_MTP_QSA must be serial or batch" >&2; exit 2 ;;
 esac
+gdn_tail=${QWEN4_GDN_TAIL-0}
+case "$gdn_tail" in
+  0) ;;
+  1)
+    [[ $path == generic && ${QWEN4_HC-torch} == fused && $batch_mode != native ]] ||
+      { echo "QWEN4_GDN_TAIL=1 requires generic, QWEN4_HC=fused and QWEN4_BATCH_MODE=stable or replay" >&2; exit 2; } ;;
+  *) echo "QWEN4_GDN_TAIL must be 0 or 1" >&2; exit 2 ;;
+esac
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
   [[ ! -v QWEN4_HC ]] || { echo "Set QWEN4_PATH=generic to configure QWEN4_HC" >&2; exit 2; }
@@ -288,6 +296,10 @@ verify_outputs() {
     echo "$1"
   fi
 }
+if [[ ! -s $out/hc/steady.o ]]; then
+  echo 'Missing hc/steady.o. After updating, run ./scripts/prepare.sh "$MODEL_DIR" again.' >&2
+  exit 1
+fi
 artifacts=$(verify_outputs "$template")
 moe="$configs/moe.sha256"
 if [[ $prefill == p101 ]]; then
@@ -346,6 +358,9 @@ else
   params+=(-e QWEN4_QSA="$qsa")
   if [[ $hc == fused ]]; then
     params+=(-e QWEN4_HC=fused -e P29_BATCH=1)
+  fi
+  if [[ $gdn_tail == 1 ]]; then
+    params+=(-e QWEN4_GDN_TAIL=1)
   fi
   if [[ $qsa_metadata == device ]]; then
     params+=(-e QWEN4_QSA_METADATA=device)

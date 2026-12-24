@@ -10,6 +10,7 @@ OPTIMIZED = PATH == "tp2"
 _BATCH_MODE = os.getenv("QWEN4_BATCH_MODE", "native")
 STABLE_BATCH = not OPTIMIZED and _BATCH_MODE in ("stable", "replay")
 REPLAY_BATCH = not OPTIMIZED and _BATCH_MODE == "replay"
+FUSED_GDN_TAIL = STABLE_BATCH and os.getenv("QWEN4_GDN_TAIL") == "1"
 DEVICE_QSA_METADATA = not OPTIMIZED and os.getenv("QWEN4_QSA_METADATA") == "device"
 # recurrent_gated_delta_rule_v310.h reserves MAX_MTP rows, including the target.
 MAX_VERIFY_WIDTH = 8
