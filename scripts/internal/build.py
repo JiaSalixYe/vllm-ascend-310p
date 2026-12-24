@@ -60,7 +60,8 @@ def build_hc():
             compile_kernel(src, flags, obj)
     # CCEC embeds the source basename in the ELF symbol table.
     for source, name in (("pv", "pv49"), ("pipe", "pipe53"), ("wy", "wy54"),
-                         ("conv", "conv66"), ("row", "row80"), ("score", "score83")):
+                         ("conv", "conv66"), ("row", "row80"), ("score", "score83"),
+                         ("steady", "steady")):
         compile_kernel(str(repo / "csrc/prefill" / (source + ".cpp")), [], name + ".o")
 
 
