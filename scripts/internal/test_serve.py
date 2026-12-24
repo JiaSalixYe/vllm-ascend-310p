@@ -43,7 +43,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             for key in ("QWEN4_GENERIC_FAST", "QWEN4_HC", "QWEN4_QSA", "QWEN4_TP", "QWEN4_DEVICES", "QWEN4_PREFILL",
                         "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
                         "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
-                        "QWEN4_GDN_ALIGN", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
+                        "QWEN4_GDN_ALIGN", "QWEN4_GDN_TAIL", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
                         "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP"):
                 env.pop(key, None)
             for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
@@ -199,6 +199,24 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                      "--no-enable-prefix-caching"):
             assert part in preset, part
         assert "QWEN4_BATCH_MODE=stable" not in preset and "--enable-expert-parallel" not in preset
+        assert "QWEN4_GDN_TAIL=" not in preset
+        assert "QWEN4_GDN_TAIL=" not in run(model, GENERIC_FAST="1", MAX_NUM_SEQS="4")
+        assert "QWEN4_PATH=tp2" in run(model, GDN_TAIL="0")
+        for value in ("1", "2", "", "on"):
+            run(model, route="tp2", GDN_TAIL=value, status=2, error="QWEN4_GDN_TAIL")
+        run(model, GENERIC_FAST="1", GDN_TAIL="1", status=2, error="QWEN4_GDN_TAIL")
+        run(model, BATCH_MODE="stable", GDN_TAIL="1", HC="torch", status=2, error="QWEN4_GDN_TAIL")
+        for degree in ("2", "4", "8", "16"):
+            stable = run(model, tp=degree, GENERIC_FAST="1", GDN_TAIL="1", BATCH_MODE="stable")
+            replay = run(model, tp=degree, GENERIC_FAST="1", GDN_TAIL="1", MAX_NUM_SEQS="4")
+            assert "QWEN4_GDN_TAIL=1" in stable and "QWEN4_BATCH_MODE=stable" in stable
+            assert "QWEN4_GDN_TAIL=1" in replay and "QWEN4_BATCH_MODE=replay" in replay
+        tail = work / output / "hc/steady.o"
+        tail.rename(tail.with_suffix(".saved"))
+        try:
+            run(model, status=1, error="prepare.sh")
+        finally:
+            tail.with_suffix(".saved").rename(tail)
         override = run(model, GENERIC_FAST="1", QSA="local", HC="torch", MTP_DRAFT="eager",
                        GDN_ALIGN="0", MAX_NUM_BATCHED_TOKENS="512", MAX_NUM_SEQS="2", MTP_QSA="serial",
                        PLE_LOOKUP="mapped", QSA_METADATA="native")

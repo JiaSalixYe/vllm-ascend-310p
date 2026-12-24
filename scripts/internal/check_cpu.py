@@ -1362,6 +1362,23 @@ class PrecisionTest(unittest.TestCase):
         torch.testing.assert_close(states, initial + torch.tensor([63, 0, 1, 64]).half()[:, None, None, None])
         torch.testing.assert_close(inputs["initial_state"], initial)
 
+    def test_gdn_tail_opt_in(self):
+        import runpy
+        from qwen4_exp import execution
+
+        for path in ("tp2", "generic"):
+            for mode in ("native", "stable", "replay"):
+                for enabled in (None, "0", "1"):
+                    with self.subTest(path=path, mode=mode, enabled=enabled), patch.dict(
+                        os.environ, QWEN4_PATH=path, QWEN4_TP="2", QWEN4_BATCH_MODE=mode
+                    ):
+                        os.environ.pop("QWEN4_GDN_TAIL", None)
+                        if enabled is not None:
+                            os.environ["QWEN4_GDN_TAIL"] = enabled
+                        flags = runpy.run_path(execution.__file__)
+                        expected = path == "generic" and mode in ("stable", "replay") and enabled == "1"
+                        self.assertIs(flags["FUSED_GDN_TAIL"], expected)
+
     def test_gdn_tail_fallback(self):
         from unittest.mock import Mock
 
