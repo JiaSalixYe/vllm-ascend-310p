@@ -137,6 +137,19 @@ def _second_draft_slots(tables, request_ids, positions, padded, pad_slot, max_le
     return slots
 
 
+def _tp2_draft_reduction(spec_config, tp_size, use_dcp):
+    # 仅绑定模型方法还不够，MRv2 的 sample_draft 也必须启用局部归约分支。
+    requested = os.getenv("QWEN4_TP2_DRAFT_REDUCE") == "1"
+    enabled = spec_config is not None and spec_config.use_local_argmax_reduction
+    if requested != enabled:
+        raise ValueError("TP2 草稿归约开关必须与 use_local_argmax_reduction 同步")
+    if requested and (tp_size != 2 or use_dcp or spec_config.num_speculative_tokens != 1
+                      or spec_config.draft_sample_method != "greedy"
+                      or "Qwen4ExpMTP" not in spec_config.draft_model_config.architectures):
+        raise ValueError("TP2 草稿局部归约只支持无 DCP 的 Qwen4 K=1 贪心草稿")
+    return requested
+
+
 def _install_local_argmax(draft, target, tp_size):
     """Bind the pinned vLLM reduction only on this draft, never on a shared head."""
     head = draft.lm_head
@@ -216,14 +229,18 @@ class AscendMTPSpeculator310(AscendTargetDependentARSpeculator, MTPSpeculator):
         from vllm_ascend._310p.models.qwen4_exp.execution import OPTIMIZED
 
         spec_config = self.vllm_config.speculative_config
-        if (spec_config is not None and spec_config.use_local_argmax_reduction
+        if OPTIMIZED:
+            from vllm_ascend._310p.models.qwen4_exp.draft import install
+
+            local = _tp2_draft_reduction(
+                spec_config, self.vllm_config.parallel_config.tensor_parallel_size, self.use_dcp
+            )
+            install(draft_model, target_model, local_argmax=local)
+        elif (spec_config is not None and spec_config.use_local_argmax_reduction
                 and "Qwen4ExpMTP" in spec_config.draft_model_config.architectures):
-            if OPTIMIZED or self.use_dcp or spec_config.draft_sample_method != "greedy":
+            if self.use_dcp or spec_config.draft_sample_method != "greedy":
                 raise ValueError("Local Qwen4 argmax requires generic greedy MTP without DCP")
             _install_local_argmax(draft_model, target_model, self.vllm_config.parallel_config.tensor_parallel_size)
-        elif OPTIMIZED:
-            from vllm_ascend._310p.models.qwen4_exp.draft import install
-            install(draft_model, target_model)
         else:
             # Keep vLLM's vocabulary sharding and exact draft projection.
             print("QWEN4_GENERIC_MTP native draft logits", flush=True)

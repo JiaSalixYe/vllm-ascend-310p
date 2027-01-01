@@ -21,6 +21,8 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 
 ### Quick start
 
+For an experimental CPU row cache and a larger TP2 context budget, see [Hybrid TP2 setup and ARM64 measurements](docs/tp2-hybrid.md). It is off by default. The 384K profile requires additional NPU memory.
+
 From the repository root on Linux, select your image and TP settings in the same shell you will use for startup. `./scripts/prepare.sh --image-ref` only prints the native image reference. Follow the [deployment guide](docs/deployment.md) to obtain the image and weights, then run
 
 ```bash

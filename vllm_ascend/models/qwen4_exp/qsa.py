@@ -1199,7 +1199,9 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
             speculative = vllm_config.speculative_config
             self._long_qsa_310 = vllm_config.model_config.max_model_len > self._dense_qsa_budget
             tp = vllm_config.parallel_config.tensor_parallel_size
-            from vllm_ascend._310p.models.qwen4_exp.execution import MAX_VERIFY_WIDTH, OPTIMIZED
+            from vllm_ascend._310p.models.qwen4_exp.execution import (
+                HYBRID, MAX_VERIFY_WIDTH, OPTIMIZED, TP2_LENGTH_BLOCKS,
+            )
             self._use_reference_qsa = not OPTIMIZED
             if (self._use_reference_qsa or self._long_qsa_310) and (
                 vllm_config.model_config.dtype != torch.float16
@@ -1210,7 +1212,8 @@ class AscendQwen4ExpQSAAttention(upstream_qsa.Qwen4ExpQSAAttention):
                 raise ValueError("310P QSA requires FP16, TP >= 2, DP1 and PP1.")
             if OPTIMIZED and (
                 tp != 2 or vllm_config.scheduler_config.max_num_seqs != 1
-                or vllm_config.model_config.max_model_len > 262145
+                or (vllm_config.model_config.max_model_len > 262145
+                    and not (HYBRID and vllm_config.model_config.max_model_len in TP2_LENGTH_BLOCKS))
             ):
                 raise ValueError("Use QWEN4_PATH=generic for custom scheduling or TP other than two.")
             from vllm.config.compilation import CUDAGraphMode

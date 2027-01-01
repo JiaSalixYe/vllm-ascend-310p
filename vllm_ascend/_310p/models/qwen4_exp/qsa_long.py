@@ -9,12 +9,22 @@ from functools import partial
 import torch
 
 from . import draft, prefill, prefill_slots
+from .execution import TP2_LENGTH_BLOCKS, TP2_PAGE_SIZE
 from .flat_kv import gather, write
 from .page_select import select as _selected_tokens
 from .verify import verify
 
 CONSUME = 4
 _SPARSE_ROWS_PER_TILE = 32
+_TP2_TOKEN_LIMITS = {blocks: length - 1 for length, blocks in TP2_LENGTH_BLOCKS.items()}
+
+
+def _linear_page_end(last, blocks):
+    """跳过空页，返回连续 KV 视图的右开边界。额外的调度槽不参与注意力。"""
+    limit = _TP2_TOKEN_LIMITS.get(blocks, (blocks - 1) * TP2_PAGE_SIZE)
+    if last < 0 or last >= limit:
+        raise ValueError(f"QSA 位置 {last} 超出专用 TP2 的可用长度 {limit}")
+    return last // TP2_PAGE_SIZE + 2
 
 
 def _page_major_index_cache(cache):
@@ -111,6 +121,10 @@ def sparse_paged_qsa(
     tokens = raw.num_actual_tokens
     logical = raw.logical_positions[:tokens].cpu().tolist()
     starts = raw.query_start_loc.cpu().tolist()
+    # 专用 TP2 只调度一条请求。先检查位置，再写入原始环、压缩组和主 KV。
+    if tokens:
+        blocks = min(cache[0].shape[0], cache[1].shape[0], indexer.compressed_key_cache.kv_cache.shape[0])
+        page_end = _linear_page_end(logical[-1], blocks)
     index_query, group_cache = _update_indexer(
         indexer, hidden[:tokens], positions[..., :tokens], raw, compressed, starts, logical
     )
@@ -138,9 +152,7 @@ def sparse_paged_qsa(
         physical = None
         page_k = page_v = None
         if stop-last_dense>=32:
-            if stop-last_dense>=128 and query.shape[1:]==(8,256) and logical[stop-1]<262144 and cache_k.shape[1:]==cache_v.shape[1:]==(1152,1,256):
-                # P39 enforces physical page = logical page + 1.
-                page_end = logical[stop-1]//1152+2
+            if stop-last_dense >= 128 and query.shape[1:] == (8, 256) and stop == tokens:
                 page_k = cache_k[1:page_end].view(-1,1,256)
                 page_v = cache_v[1:page_end].view(-1,1,256)
             else:

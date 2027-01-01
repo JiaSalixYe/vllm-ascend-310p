@@ -26,6 +26,15 @@ if __name__ == "__main__":
         docker.write_text('''#!/bin/sh
 echo "$*" >> docker.log
 case "$*" in
+  *"--entrypoint gcc "*)
+    for arg in "$@"; do
+      case "$arg" in
+        *":/out") printf 'mock' > "${arg%:/out}/ple_ssd.so"; exit 0 ;;
+      esac
+    done
+    exit 1 ;;
+esac
+case "$*" in
   *"/layout.py discover "*) printf "%s\\n" /alt/vllm /python/site-packages/vllm_ascend /src-tree/csrc/build /python/site-packages/vllm_ascend/_cann_ops_custom/vendors/native/kernel/ascend310p ;;
 esac
 if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
@@ -46,7 +55,9 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                         "QWEN4_GDN_ALIGN", "QWEN4_GDN_TAIL", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
                         "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP"):
                 env.pop(key, None)
-            for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
+            for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS",
+                        "HYBRID", "HYBRID_CONTEXT", "PLE_CACHE_MIB", "SHORT_GRAPH",
+                        "QSA_BUCKETS", "QSA_SHARED_SLOTS", "TP2_DRAFT_REDUCE"):
                 env.pop("QWEN4_" + key, None)
             env.update({"QWEN4_" + key: value for key, value in settings.items()})
             if route is not None:
@@ -76,6 +87,33 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
             run(*invalid, status=2)
         assert "--runtime=ascend" not in run(model, "--check")
         assert "--cpus=8 " in run(model)
+        hybrid = run(model, HYBRID="1")
+        run(model, PLE_LOOKUP="direct", status=2, error="QWEN4_HYBRID")
+        assert "--num-gpu-blocks-override 354 --max-model-len 393217 " in hybrid
+        assert "VLLM_310P_PLE_CACHE_MIB=64 " in hybrid and "VLLM_310P_SHORT_GRAPH=1 " in hybrid
+        assert all(key not in hybrid for key in ("QSA_BUCKETS", "QSA_SHARED_SLOTS", "TP2_DRAFT_REDUCE",
+                                                 "use_local_argmax_reduction"))
+        v2 = run(model, HYBRID="1", QSA_BUCKETS="16384,131072", QSA_SHARED_SLOTS="1", TP2_DRAFT_REDUCE="1")
+        assert "QWEN4_QSA_BUCKETS=16384,131072 " in v2 and "QWEN4_QSA_SHARED_SLOTS=1 " in v2
+        assert "QWEN4_TP2_DRAFT_REDUCE=1 " in v2 and '"use_local_argmax_reduction":true' in v2
+        for limits in ("2048", "16384,", "65536,16384", "16384,16384", "16384,65536,131072"):
+            run(model, HYBRID="1", QSA_BUCKETS=limits, status=2)
+        run(model, HYBRID="1", SHORT_GRAPH="0", QSA_BUCKETS="65536", status=2)
+        run(model, HYBRID="1", SHORT_GRAPH="0", QSA_SHARED_SLOTS="1", status=2)
+        run(model, HYBRID="1", TP2_DRAFT_REDUCE="2", status=2)
+        run(model, TP2_DRAFT_REDUCE="1", status=2)
+        control = run(model, HYBRID="1", HYBRID_CONTEXT="262144", SHORT_GRAPH="0", PLE_CACHE_MIB="0")
+        assert "--num-gpu-blocks-override 240 --max-model-len 262145 " in control
+        assert "VLLM_310P_PLE_CACHE_MIB=0 " in control and "VLLM_310P_SHORT_GRAPH=0 " in control
+        run(model, route="generic", HYBRID="1", status=2)
+        run(model, HYBRID="1", HYBRID_CONTEXT="524288", status=2)
+        run(model, HYBRID="1", PLE_CACHE_MIB="513", status=2)
+        run(model, SHORT_GRAPH="1", status=2)
+        run(model, HYBRID="1", prefill="p96-base", status=2, error="QWEN4_HYBRID")
+        direct = run(model, HYBRID="1", PLE_LOOKUP="direct")
+        assert "--entrypoint gcc " in direct and "/ple_ssd.so:/ple_ssd.so:ro" in direct
+        assert "QWEN4_PLE_LOOKUP=direct " in direct
+        assert "--entrypoint gcc " not in hybrid and "/ple_ssd.so" not in hybrid
         assert "--cpus=2 " in run(model, tp="8", cpus=2).splitlines()[-1]
         small = run(model, cpus=1)
         assert small.count("--cpus=1 ") == 1 + int(release)
