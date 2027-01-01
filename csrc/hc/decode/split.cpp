@@ -14,7 +14,7 @@ extern "C" __global__ __aicore__ void hc_affine(GM_ADDR residual, GM_ADDR weight
                                                GM_ADDR inv, GM_ADDR output) {
 #else
 extern "C" __global__ __aicore__ void hc_square(GM_ADDR residual, GM_ADDR block,
-                           GM_ADDR scales, GM_ADDR output, GM_ADDR squares) {
+                           GM_ADDR scales, GM_ADDR output, GM_ADDR squares, uint64_t partial) {
 #endif
     constexpr int N=2048;
     int lane=GetBlockIdx();
@@ -29,7 +29,9 @@ extern "C" __global__ __aicore__ void hc_square(GM_ADDR residual, GM_ADDR block,
     B.SetGlobalBuffer((__gm__ half*)block+(lane/4)*N);
     S.SetGlobalBuffer((__gm__ float*)scales);
     GlobalTensor<float> Q;
-    Q.SetGlobalBuffer((__gm__ float*)squares+lane*N);
+    constexpr int groups=N/64;
+    Q.SetGlobalBuffer((__gm__ float*)squares+lane*(partial ? groups : N));
+    LocalTensor<float> means(TPosition::VECCALC,32768,groups);
 #endif
     LocalTensor<half> h(TPosition::VECCALC,0,8*N);
     auto f=h.ReinterpretCast<float>();
@@ -55,10 +57,18 @@ extern "C" __global__ __aicore__ void hc_square(GM_ADDR residual, GM_ADDR block,
     Cast(h,x,RoundMode::CAST_NONE,N); vec();
     Cast(x,h,RoundMode::CAST_NONE,N); vec();
     Mul(temp,x,x,N);
+    // 先保留残差的 FP16 舍入，再按 64 个 FP32 元素归约。最终均值仍由 Torch 计算。
+    if(partial){
+        vec();
+        WholeReduceSum(means,temp,64,groups,1,1,8);
+        vec();
+        Muls(means,means,1.f/64,groups);
+    }
 #endif
     fence<HardEvent::V_MTE3>();
     DataCopy(Y,h,N);
 #ifndef HC_AFFINE
-    DataCopy(Q,temp,N);
+    if(partial)DataCopy(Q,means,groups);
+    else DataCopy(Q,temp,N);
 #endif
 }

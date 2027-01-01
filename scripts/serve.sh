@@ -138,10 +138,13 @@ gdn_tail=${QWEN4_GDN_TAIL-0}
 case "$gdn_tail" in
   0) ;;
   1)
-    [[ $path == generic && ${QWEN4_HC-torch} == fused && $batch_mode != native ]] ||
-      { echo "QWEN4_GDN_TAIL=1 requires generic, QWEN4_HC=fused and QWEN4_BATCH_MODE=stable or replay" >&2; exit 2; } ;;
+    [[ $path == tp2 || ( $path == generic && ${QWEN4_HC-torch} == fused && $batch_mode != native ) ]] ||
+      { echo "QWEN4_GDN_TAIL=1 requires TP2 or generic fused HC with stable/replay batches" >&2; exit 2; } ;;
   *) echo "QWEN4_GDN_TAIL must be 0 or 1" >&2; exit 2 ;;
 esac
+hc_partial=${QWEN4_HC_PARTIAL-0}
+[[ $hc_partial == 0 || ( $hc_partial == 1 && ( $path == tp2 || ${QWEN4_HC-torch} == fused ) ) ]] ||
+  { echo "QWEN4_HC_PARTIAL must be 0 or 1 (1 requires TP2 or fused HC)" >&2; exit 2; }
 memory=18
 if [[ $path == tp2 && $tp == 2 ]]; then
   [[ ! -v QWEN4_HC ]] || { echo "Set QWEN4_PATH=generic to configure QWEN4_HC" >&2; exit 2; }
@@ -265,10 +268,9 @@ if [[ $profile_name == release ]]; then
   missing=
   if [[ ! -f $link/ascend/__init__.py || ! -s $link/ascend/__init__.py ]]; then
     missing=$link/ascend/__init__.py
-  elif [[ $arch == arm64 && ! -e $link/arm64-artifacts-release.build && ! -L $link/arm64-artifacts-release.build ]]; then
-    # Old release builds predate the native ARM64 inventory. Never synthesize
-    # a record from unverified output or substitute a different image for it.
-    missing=$link/arm64-artifacts-release.build
+  elif [[ ! -e $link/$arch-artifacts-release.build && ! -L $link/$arch-artifacts-release.build ]]; then
+    # 旧版构建缺少本机清单时须重新编译，不能从已有文件反推摘要。
+    missing=$link/$arch-artifacts-release.build
   fi
   if [[ -n $missing ]]; then
     echo "Missing or invalid $missing." >&2
@@ -281,20 +283,13 @@ if [[ $profile_name == release ]]; then
   fi
   out=$(realpath -e "$link")
   python3 -B scripts/internal/release.py "$out/ascend"
-  if [[ $arch == arm64 ]]; then
-    select_built_snapshot "$out/arm64-artifacts-release.build"
-  fi
+  select_built_snapshot "$out/$arch-artifacts-release.build"
 else
   out=$(realpath -e build/qwen4-current)
 fi
 verify_outputs() {
-  if [[ $arch == arm64 ]]; then
-    python3 -B scripts/internal/artifacts.py "$out" "$1" "$child" || return 1
-    echo "$out/arm64-${1##*/}"
-  else
-    check_files "Compiled artifacts ($profile_name/$arch)" "$out" "$1" || return 1
-    echo "$1"
-  fi
+  python3 -B scripts/internal/artifacts.py "$out" "$1" "$child" "$arch" || return 1
+  echo "$out/$arch-${1##*/}"
 }
 if [[ ! -s $out/hc/steady.o ]]; then
   echo 'Missing hc/steady.o. After updating, run ./scripts/prepare.sh "$MODEL_DIR" again.' >&2
@@ -352,15 +347,14 @@ params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_l
 if [[ $ple_indices == checkpoint ]]; then
   echo "Warning: using rounded PLE indices for historical comparisons. This changes lookup rows." >&2
 fi
+if [[ $gdn_tail == 1 ]]; then params+=(-e QWEN4_GDN_TAIL=1); fi
+if [[ $hc_partial == 1 ]]; then params+=(-e QWEN4_HC_PARTIAL=1); fi
 if [[ $path == tp2 ]]; then
   params+=(-e P29_BATCH=1)
 else
   params+=(-e QWEN4_QSA="$qsa")
   if [[ $hc == fused ]]; then
     params+=(-e QWEN4_HC=fused -e P29_BATCH=1)
-  fi
-  if [[ $gdn_tail == 1 ]]; then
-    params+=(-e QWEN4_GDN_TAIL=1)
   fi
   if [[ $qsa_metadata == device ]]; then
     params+=(-e QWEN4_QSA_METADATA=device)

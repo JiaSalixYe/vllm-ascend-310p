@@ -1,6 +1,7 @@
 """Private ACL runtime handles. Single device per worker, preserve tensor lifetimes."""
 import ctypes as C
 import hashlib
+import os
 from pathlib import Path
 import torch
 from hc_abi import launch_host
@@ -8,6 +9,7 @@ from hc_abi import launch_host
 P=C.c_void_p
 acl=C.CDLL('libascendcl.so')
 handles={}
+HC_PARTIAL = os.getenv('QWEN4_HC_PARTIAL') == '1'
 
 
 def check(status,what):
@@ -31,8 +33,11 @@ def load(file, name, *, key=None):
     handles[key or name]=(binary,fn)
 
 
-def launch(name,*tensors):
+def launch(name,*tensors,scalar=None):
     addresses=[t.data_ptr() for t in tensors]
+    # hc_square 末尾的 uint64_t 与 64 位主机上的指针占用相同长度的参数槽。
+    if scalar is not None:
+        addresses.append(scalar)
     stream=P(torch.npu.current_stream().npu_stream)
     check(launch_host(acl,handles[name][1],stream,addresses),name)
 
@@ -69,8 +74,8 @@ def combine(x,block,scales,gamma):
 def split_combine(x,block,scales,gamma):
     validate_combine(x,block,scales,gamma)
     residual=torch.empty_like(x)
-    square=x.new_empty((2,4,2048),dtype=torch.float32)
-    launch('hc_square',x,block,scales,residual,square)
+    square=x.new_empty((2,4,32 if HC_PARTIAL else 2048),dtype=torch.float32)
+    launch('hc_square',x,block,scales,residual,square,scalar=int(HC_PARTIAL))
     inverse=torch.rsqrt(square.mean(-1,keepdim=True)+1e-6)
     norm=torch.empty_like(x)
     launch('hc_affine',residual,gamma,inverse,norm)

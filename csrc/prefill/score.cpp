@@ -54,60 +54,71 @@ extern "C" __global__ __aicore__ void score83(GM_ADDR keys,GM_ADDR beta,GM_ADDR 
     if(chunks<1 || chunks>64 || limit<1 || limit>16*chunks)return;
     DataCopy(tri,T,4096);
     fence83<HardEvent::MTE2_V>();
-    for(int job=GetBlockIdx();job<limit;job+=8){
-        int ki=(job/(2*chunks))*chunks+job%chunks;
+    // K 按 [8, chunks] 展开。将共享 K 的两个 V 头放在同一核相邻处理。
+    for(int ki=GetBlockIdx();ki<8*chunks;ki+=8){
+        const int first=ki+(ki/chunks)*chunks;
+        if(first>=limit)break;
         DataCopy(k,K[ki*8192],8192);
-        DataCopy(bet,B[job*64],64);
-        DataCopy(g,G[job*64],64);
-        fence83<HardEvent::MTE2_V>();
-        Cast(bf,bet,RoundMode::CAST_NONE,64);
-        Cast(kb,k,RoundMode::CAST_NONE,8192);
-        Exp(ex,g,64); vec83();
-        broadcast83(bf,copy,vals);
-        for(int j=0;j<128;j+=64)
-            Mul(kb[j],kb[j],vals,64,64,BinaryRepeatParams{1,1,0,16,16,1});
-        vec83();
-        Cast(halfkb,kb,RoundMode::CAST_NONE,8192);
-        fence83<HardEvent::V_MTE3>();
-        // ND to NZ in eight strided bursts for each operand.
-        for(int j=0;j<8;j++){
-            DataCopy(al[j*1024],halfkb[j*16],DataCopyParams{64,1,7,0});
-            DataCopy(bl[j*1024],k[j*16],DataCopyParams{64,1,7,0});
+        for(int head=0;head<2;head++){
+            const int job=first+head*chunks;
+            if(job>=limit)break;
+            DataCopy(bet,B[job*64],64);
+            DataCopy(g,G[job*64],64);
+            fence83<HardEvent::MTE2_V>();
+            // 左矩阵和 W 使用各自的 beta 与 g，每个头都从原始 K 重新计算。
+            Cast(bf,bet,RoundMode::CAST_NONE,64);
+            Cast(kb,k,RoundMode::CAST_NONE,8192);
+            Exp(ex,g,64); vec83();
+            broadcast83(bf,copy,vals);
+            for(int j=0;j<128;j+=64)
+                Mul(kb[j],kb[j],vals,64,64,BinaryRepeatParams{1,1,0,16,16,1});
+            vec83();
+            Cast(halfkb,kb,RoundMode::CAST_NONE,8192);
+            fence83<HardEvent::V_MTE3>();
+            for(int j=0;j<8;j++)
+                DataCopy(al[j*1024],halfkb[j*16],DataCopyParams{64,1,7,0});
+            // 右矩阵只需一次 ND→NZ 转换，第二个头直接读取保留在 L0B 的 K。
+            if(head==0){
+                for(int j=0;j<8;j++)
+                    DataCopy(bl[j*1024],k[j*16],DataCopyParams{64,1,7,0});
+            }
+            fence83<HardEvent::MTE3_MTE1>();
+            LoadData2DParams ld;
+            ld.startIndex=0; ld.repeatTimes=8; ld.srcStride=4; ld.dstGap=0; ld.ifTranspose=false;
+            for(int j=0;j<4;j++)LoadData(a[j*2048],al[j*256],ld);
+            if(head==0){
+                ld.repeatTimes=32; ld.srcStride=1;
+                LoadData(b,bl,ld);
+            }
+            fence83<HardEvent::MTE1_M>();
+            MmadParams mm;
+            mm.m=64; mm.n=64; mm.k=128; mm.cmatrixInitVal=true;
+            Mmad(c,a,b,mm);
+            // W 沿用未舍入的 FP32 乘积，仅 Cube 左矩阵使用 FP16。
+            broadcast83(ex,copy,vals);
+            for(int j=0;j<128;j+=64)
+                Mul(kb[j],kb[j],vals,64,64,BinaryRepeatParams{1,1,0,16,16,1});
+            vec83();
+            Cast(d,kb,RoundMode::CAST_NONE,8192);
+            broadcast83(g,copy,vals);
+            Sub(decay,vals,g,64,64,BinaryRepeatParams{1,0,1,8,1,0}); vec83();
+            Mul(decay,decay,tri,4096); vec83();
+            Exp(decay,decay,4096); vec83();
+            Mul(decay,decay,tri,4096); vec83();
+            fence83<HardEvent::M_V>();
+            DataCopyEnhancedParams enh;
+            enh.blockMode=BlockMode::BLOCK_MODE_MATRIX;
+            DataCopy(acc,c,DataCopyParams{1,16,0,0},enh); vec83();
+            for(int j=0;j<4;j++)
+                Adds(score[j*16],acc[j*1024],0.f,16,64,UnaryRepeatParams{1,1,8,2});
+            vec83();
+            Mul(score,score,decay,4096); vec83();
+            Muls(score,score,-1.f,4096); vec83();
+            Adds(score,score,0.f,4096);
+            fence83<HardEvent::V_MTE3>();
+            DataCopy(S[job*4096],score,4096);
+            DataCopy(D[job*8192],d,8192);
+            PipeBarrier<PIPE_ALL>();
         }
-        fence83<HardEvent::MTE3_MTE1>();
-        LoadData2DParams ld;
-        ld.startIndex=0; ld.repeatTimes=8; ld.srcStride=4; ld.dstGap=0; ld.ifTranspose=false;
-        for(int j=0;j<4;j++)LoadData(a[j*2048],al[j*256],ld);
-        ld.repeatTimes=32; ld.srcStride=1;
-        LoadData(b,bl,ld);
-        fence83<HardEvent::MTE1_M>();
-        MmadParams mm;
-        mm.m=64; mm.n=64; mm.k=128; mm.cmatrixInitVal=true;
-        Mmad(c,a,b,mm);
-        // W uses the unrounded FP32 product. Only the Cube's left input is half.
-        broadcast83(ex,copy,vals);
-        for(int j=0;j<128;j+=64)
-            Mul(kb[j],kb[j],vals,64,64,BinaryRepeatParams{1,1,0,16,16,1});
-        vec83();
-        Cast(d,kb,RoundMode::CAST_NONE,8192);
-        broadcast83(g,copy,vals);
-        Sub(decay,vals,g,64,64,BinaryRepeatParams{1,0,1,8,1,0}); vec83();
-        Mul(decay,decay,tri,4096); vec83();
-        Exp(decay,decay,4096); vec83();
-        Mul(decay,decay,tri,4096); vec83();
-        fence83<HardEvent::M_V>();
-        DataCopyEnhancedParams enh;
-        enh.blockMode=BlockMode::BLOCK_MODE_MATRIX;
-        DataCopy(acc,c,DataCopyParams{1,16,0,0},enh); vec83();
-        for(int j=0;j<4;j++)
-            Adds(score[j*16],acc[j*1024],0.f,16,64,UnaryRepeatParams{1,1,8,2});
-        vec83();
-        Mul(score,score,decay,4096); vec83();
-        Muls(score,score,-1.f,4096); vec83();
-        Adds(score,score,0.f,4096);
-        fence83<HardEvent::V_MTE3>();
-        DataCopy(S[job*4096],score,4096);
-        DataCopy(D[job*8192],d,8192);
-        PipeBarrier<PIPE_ALL>();
     }
 }

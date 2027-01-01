@@ -44,7 +44,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
                         "QWEN4_HOST_MEMORY_GIB", "QWEN4_PATH", "QWEN4_MODE", "QWEN4_MTP_K", "QWEN4_MTP_ROUTER",
                         "QWEN4_MTP_QSA", "QWEN4_MTP_PREPARE", "QWEN4_MTP_DRAFT", "QWEN4_MTP_ARGMAX",
                         "QWEN4_GDN_ALIGN", "QWEN4_GDN_TAIL", "QWEN4_BATCH_MODE", "QWEN4_EP", "QWEN4_PREFIX_CACHING",
-                        "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP"):
+                        "QWEN4_QSA_METADATA", "QWEN4_PLE_INDICES", "QWEN4_PLE_LOOKUP", "QWEN4_HC_PARTIAL"):
                 env.pop(key, None)
             for key in ("MAX_MODEL_LEN", "MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "NUM_GPU_BLOCKS"):
                 env.pop("QWEN4_" + key, None)
@@ -201,8 +201,16 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "QWEN4_BATCH_MODE=stable" not in preset and "--enable-expert-parallel" not in preset
         assert "QWEN4_GDN_TAIL=" not in preset
         assert "QWEN4_GDN_TAIL=" not in run(model, GENERIC_FAST="1", MAX_NUM_SEQS="4")
-        assert "QWEN4_PATH=tp2" in run(model, GDN_TAIL="0")
-        for value in ("1", "2", "", "on"):
+        assert "QWEN4_GDN_TAIL=" not in run(model, route="tp2")
+        assert "QWEN4_GDN_TAIL=1" in run(model, route="tp2", GDN_TAIL="1")
+        assert "QWEN4_GDN_TAIL=" not in run(model, route="tp2", GDN_TAIL="0")
+        assert "QWEN4_GDN_TAIL=" not in run(model, prefill="p96-base")
+        assert "QWEN4_HC_PARTIAL=" not in run(model)
+        assert "QWEN4_HC_PARTIAL=1" in run(model, HC_PARTIAL="1")
+        assert "QWEN4_HC_PARTIAL=1" in run(model, GENERIC_FAST="1", HC_PARTIAL="1")
+        run(model, route="generic", HC="torch", HC_PARTIAL="1", status=2, error="QWEN4_HC_PARTIAL")
+        for value in ("2", "", "on"):
+            run(model, route="tp2", HC_PARTIAL=value, status=2, error="QWEN4_HC_PARTIAL")
             run(model, route="tp2", GDN_TAIL=value, status=2, error="QWEN4_GDN_TAIL")
         run(model, GENERIC_FAST="1", GDN_TAIL="1", status=2, error="QWEN4_GDN_TAIL")
         run(model, BATCH_MODE="stable", GDN_TAIL="1", HC="torch", status=2, error="QWEN4_GDN_TAIL")
@@ -368,7 +376,7 @@ if [ "$1 $2" = "image inspect" ]; then echo "$DOCKER_DEFAULT_PLATFORM"; fi
         assert "--tensor-parallel-size 2" in launch and "--speculative-config" in launch
         assert "QWEN4_PREFILL=p96" in launch and "--no-async-scheduling" in launch
         assert "--runtime=ascend" in launch and launch.count("/kernel/ascend310p/") == 4
-        prefix = "arm64-" if platform.machine() in ("aarch64", "arm64") else ""
+        prefix = "arm64-" if platform.machine() in ("aarch64", "arm64") else "amd64-"
         assert f"/{prefix}{artifacts}.sha256:/qwen4-artifacts.sha256:ro" in launch
         assert ":/alt/vllm/models/qwen4_exp/amd/model.py:ro" in launch
         assert ":/python/site-packages/vllm_ascend/_310p/models:ro" in launch
