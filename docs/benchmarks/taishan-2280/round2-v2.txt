@@ -1,0 +1,15 @@
+METRIC {"case": "short", "prompt": 46, "output": 256, "ttft": 36.073408506810665, "elapsed": 55.765579426661134, "decode": 12.949308689117164, "sha": "8131957b5cb48148"}
+METRIC {"case": "short", "prompt": 46, "output": 256, "ttft": 4.278452426195145, "elapsed": 12.248580574989319, "decode": 31.99446674374737, "sha": "8131957b5cb48148"}
+METRIC {"case": "short", "prompt": 46, "output": 256, "ttft": 0.42579071782529354, "elapsed": 8.415732745081186, "decode": 31.91512518240117, "sha": "8131957b5cb48148"}
+METRIC {"case": "short", "prompt": 46, "output": 256, "ttft": 0.4295180644840002, "elapsed": 8.440192779526114, "decode": 31.83252460884119, "sha": "8131957b5cb48148"}
+METRIC {"case": "code", "prompt": 54, "output": 384, "ttft": 25.352460592985153, "elapsed": 51.534885780885816, "decode": 14.6281330797802, "sha": "4fdea6a5ba2fb5b0"}
+METRIC {"case": "code", "prompt": 54, "output": 384, "ttft": 0.4270462282001972, "elapsed": 11.598075916990638, "decode": 34.2851116387526, "sha": "4fdea6a5ba2fb5b0"}
+METRIC {"case": "code", "prompt": 54, "output": 384, "ttft": 0.4292387571185827, "elapsed": 11.649210156872869, "decode": 34.13555938372424, "sha": "4fdea6a5ba2fb5b0"}
+METRIC {"case": "code", "prompt": 54, "output": 384, "ttft": 0.42666218243539333, "elapsed": 11.622936045750976, "decode": 34.20780919399387, "sha": "4fdea6a5ba2fb5b0"}
+METRIC {"case": "cross", "prompt": 1899, "output": 384, "ttft": 21.58999373205006, "elapsed": 51.75637072697282, "decode": 12.69625451092327, "sha": "15073d0f035783fb"}
+METRIC {"case": "cross", "prompt": 1899, "output": 384, "ttft": 2.70407697558403, "elapsed": 14.990644413977861, "decode": 31.172253920421888, "sha": "15073d0f035783fb"}
+METRIC {"case": "cross", "prompt": 1899, "output": 384, "ttft": 2.706353498622775, "elapsed": 14.967801813036203, "decode": 31.236114215788074, "sha": "15073d0f035783fb"}
+METRIC {"case": "cross", "prompt": 1899, "output": 384, "ttft": 2.7104197684675455, "elapsed": 14.971889182925224, "decode": 31.23606046338941, "sha": "15073d0f035783fb"}
+METRIC {"case": "medium_decode", "prompt": 14936, "output": 256, "ttft": 171.84194064885378, "elapsed": 188.5562957096845, "decode": 15.256346958763622, "sha": "0fae96e6355346eb"}
+METRIC {"case": "medium_decode", "prompt": 14936, "output": 256, "ttft": 24.372822236269712, "elapsed": 33.33642823807895, "decode": 28.448372223023867, "sha": "0fae96e6355346eb"}
+METRIC {"case": "medium_decode", "prompt": 14936, "output": 256, "ttft": 17.26548097282648, "elapsed": 26.12142428010702, "decode": 28.79422226995994, "sha": "0fae96e6355346eb"}

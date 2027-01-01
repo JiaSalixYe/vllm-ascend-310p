@@ -1,12 +1,15 @@
 # Modified for Qwen4 TP2 on Ascend 310P (community fork).
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Ascend project
+import os
+
 import numpy as np
 import torch
 from vllm.config.compilation import CUDAGraphMode
 
 from vllm_ascend._310p.attention.gdn_310 import AscendGatedDeltaNetAttention310
 from vllm_ascend._310p.models.qwen4_exp.execution import DEVICE_QSA_METADATA, MAX_VERIFY_WIDTH, OPTIMIZED, STABLE_BATCH
+from vllm_ascend._310p.models.qwen4_exp.execution import TP2_LENGTH_BLOCKS
 from vllm_ascend._310p.worker.v2.model_state import Ascend310PMambaHybridModelState
 from vllm_ascend.models.qwen4_exp.model_state import AscendQwen4ExpModelState
 
@@ -38,6 +41,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             torch.ones((capacity, budget), device=device, dtype=torch.bool),
         )
         max_len = vllm_config.model_config.max_model_len
+        self._tp2_limit = max_len - 1
+        self._short_graph_enabled = (
+            os.getenv("VLLM_310P_HYBRID") == "1" and os.getenv("VLLM_310P_SHORT_GRAPH") == "1"
+        )
+        self._capture_short_qsa = False
+        self._replay_short_qsa = False
+        self._capture_qsa_limit = self._replay_qsa_limit = 0
+        self._qsa_buckets = ()
+        self._short_lookup = None
+        self._logged_history_reuse = False
         self._graph_long_qsa = None
         if max_len > budget and not OPTIMIZED:
             if not 1 <= self._graph_query_len <= MAX_VERIFY_WIDTH or budget != 2048:
@@ -57,12 +70,13 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             )
             self._generic_replayed = False
         elif max_len > budget:
-            if max_requests != 1 or capacity not in (1, 2) or max_len != 262145 or budget != 2048:
-                raise ValueError("310P long QSA graph requires one request and at most two queries at 262144")
+            if max_requests != 1 or capacity not in (1, 2) or max_len not in TP2_LENGTH_BLOCKS or budget != 2048:
+                raise ValueError("TP2 长图只支持单请求、一或两行、256K 或 384K")
             # Fixed addresses throughout replay. Both rows share the
             # position lookup across all ten sparse layers.
-            self._group_lookup = torch.tensor(
-                [[i//4,(i+1)//4] for i in range(max_len-1)], dtype=torch.long, device=device)
+            offsets = torch.arange(self._tp2_limit, dtype=torch.long, device="cpu")
+            self._group_lookup = torch.stack((offsets // 4, (offsets + 1) // 4), dim=1).to(device)
+            groups = self._tp2_limit // 4
             self._p23_offsets = torch.arange(4, device=device, dtype=torch.long)
             self._graph_long_qsa = (
                 torch.zeros(capacity, device=device, dtype=torch.long),
@@ -71,12 +85,19 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                 torch.zeros(max_len, device=device, dtype=torch.long),
                 torch.arange(max_len // 4, device=device, dtype=torch.long)+288,
                 torch.zeros((capacity, 2), device=device, dtype=torch.long),
-                torch.zeros((capacity,65537,4), device=device, dtype=torch.long),
-                torch.zeros((capacity,65537,4), device=device, dtype=torch.bool),
-                torch.full((1,),65536, device=device, dtype=torch.long),
+                torch.zeros((capacity, groups + 1, 4), device=device, dtype=torch.long),
+                torch.zeros((capacity, groups + 1, 4), device=device, dtype=torch.bool),
+                torch.full((1,), groups, device=device, dtype=torch.long),
             )
             self._graph_main_columns = torch.arange(max_len, device=device, dtype=torch.long)
             self._graph_group_columns = torch.arange(max_len // 4, device=device, dtype=torch.long)
+            if self._short_graph_enabled:
+                from .hybrid_graph import read_buckets, short_tables
+
+                self._qsa_buckets = read_buckets(os.getenv("QWEN4_QSA_BUCKETS"), max_len)
+                if os.getenv("QWEN4_QSA_SHARED_SLOTS") == "1":
+                    self._short_lookup = short_tables(budget, device)
+                    self._short_slots = tuple(torch.empty_like(t[:capacity]) for t in self._short_lookup)
         self._graph_ple = (
             torch.zeros(max_requests, device=device, dtype=torch.int64),
             torch.zeros(max_requests, device=device, dtype=torch.bool),
@@ -131,6 +152,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         capture = kwargs.get("for_capture", args[6] if len(args) > 6 else False)
         mode = kwargs.get("cudagraph_mode", args[1] if len(args) > 1 else None)
         active = self._decode_graph and (mode == CUDAGraphMode.FULL or capture)
+        self._replay_short_qsa = False
+        self._replay_qsa_limit = 0
         if (OPTIMIZED and active and not capture and self._graph_long_qsa is not None
                 and batch.pcp is None and not getattr(batch,"is_dummy",False)
                 and batch.num_reqs == batch.num_reqs_after_padding == 1
@@ -150,10 +173,16 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
 
         if OPTIMIZED and self._decode_graph and not capture and batch.num_reqs == 1 and self._graph_long_qsa is not None:
             start = int(batch.num_computed_tokens_np[0])
-            if start >= 262140:
+            if start >= self._tp2_limit - 4:
                 print('P18_TAIL', start, batch.num_tokens, active, flush=True)
-            if start + batch.num_tokens > 262144:
+            if start + batch.num_tokens > self._tp2_limit:
                 raise ValueError('long verify cannot access the scheduler reserve')
+            if self._short_graph_enabled and active and not getattr(batch, "is_dummy", False):
+                from .hybrid_graph import graph_limit
+
+                budget = self._graph_arange.numel()
+                self._replay_qsa_limit = graph_limit(batch, budget, self._qsa_buckets)
+                self._replay_short_qsa = self._replay_qsa_limit == budget
         if not active:
             if DEVICE_QSA_METADATA and not capture:
                 from .qsa_fallback import bind_target_step
@@ -198,6 +227,18 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             visible[live:].zero_()
             visible[live:, 0] = True
         long_inputs = self._graph_long_qsa
+        if capture and self._capture_short_qsa and long_inputs is not None:
+            # 捕获时将不可变的顺序组号写进短图，长短图共用原始环、压缩索引和 KV。
+            if self._short_lookup is None:
+                long_inputs = (*long_inputs, self._graph_arange[:self._graph_arange.numel() // 4])
+            else:
+                # 捕获预热也会执行 gather，须先填入合法的槽号和非空可见掩码。
+                for table_data, dst in zip(self._short_lookup, self._short_slots):
+                    dst.copy_(table_data[:tokens])
+                long_inputs = (*long_inputs, *self._short_slots)
+        elif capture and self._capture_qsa_limit and long_inputs is not None:
+            # 仅缩短打分范围。压缩索引始终写入全宽地址，换档不重建历史。
+            long_inputs = (*long_inputs, self._graph_group_columns[:self._capture_qsa_limit // 4])
         if long_inputs is not None and live and self._graph_qsa_layers:
             layer = self._graph_qsa_layers[0]
             main = metadata[layer.layer_name]
@@ -209,6 +250,10 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
             pos.copy_(side.logical_positions[:live])
             if OPTIMIZED:
                 long_inputs[5].copy_(self._group_lookup.index_select(0, pos))
+                if self._replay_short_qsa and self._short_lookup is not None:
+                    # 来自同一批次的实际逻辑位置。拒绝草稿时允许重新访问上一行。
+                    for table_data, dst in zip(self._short_lookup, self._short_slots):
+                        dst.copy_(table_data.index_select(0, pos))
             raw_page.copy_(side.block_table[0, :1])
             main_slot.copy_(main.slot_mapping[:live])
             page = layer.kv_cache[0].shape[1]
@@ -300,6 +345,25 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
         return context
 
     def prepare_inputs(self, input_batch, req_states):
+        import os
+
+        reuse_history = (
+            OPTIMIZED
+            and os.getenv("VLLM_310P_HYBRID") == "1"
+            and os.getenv("QWEN4_PREFILL", "p96") == "p96"
+            and self.vllm_config.num_speculative_tokens == 1
+            and input_batch.pcp is None
+            and not getattr(input_batch, "is_dummy", False)
+            and input_batch.num_reqs == input_batch.num_reqs_after_padding == 1
+            and input_batch.num_tokens == input_batch.num_tokens_after_padding == 2
+            and not input_batch.is_prefilling_np[0]
+            and input_batch.num_draft_tokens_per_req is not None
+            and input_batch.num_draft_tokens_per_req[0] == 1
+            and tuple(input_batch.query_start_loc_np) == (0, 2)
+        )
+        if reuse_history:
+            # 只接受本轮 _prepare_ngram_context 产生的快照，不能沿用上一条请求的历史。
+            self._ple_history_cpu = None
         inputs = super().prepare_inputs(input_batch, req_states)
         hash_inputs = (
             input_batch.input_ids[: input_batch.num_tokens_after_padding],
@@ -317,7 +381,19 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                         value.to("cpu", copy=True)
                         for value in (layer.layer_multipliers, layer.ngram_heads_vocab_sizes, layer.ngram_heads_offsets)
                     )
-                if (
+                if reuse_history and self._ple_history_cpu is not None:
+                    # 主机的草稿位可能只是占位符。设备补好两枚真实 token 后只读一次，
+                    # 各 PLE 层共用本轮的 CPU 输入，模型前向仍使用原来的设备张量。
+                    hash_inputs = (
+                        hash_inputs[0].to(device="cpu", dtype=torch.int64),
+                        torch.from_numpy(input_batch.query_start_loc_np).long(),
+                        self._ple_history_cpu.long(),
+                    )
+                    reuse_history = False
+                    if not getattr(self, "_logged_history_reuse", False):
+                        print("HYBRID_PLE_HISTORY_CPU", flush=True)
+                        self._logged_history_reuse = True
+                elif (
                     input_batch.pcp is None
                     and not getattr(input_batch, "is_dummy", False)
                     and not self.vllm_config.num_speculative_tokens
@@ -343,5 +419,8 @@ class AscendQwen4Exp310ModelState(AscendQwen4ExpModelState, Ascend310PMambaHybri
                     layer.heads_per_ngram,
                     return_cpu=True,
                 )
-                embedding.stage_310p_graph_rows(ids)
+                embedding.stage_310p_graph_rows(
+                    ids,
+                    cacheable=not getattr(input_batch, "is_dummy", False) and not input_batch.is_prefilling_np.any(),
+                )
         return inputs

@@ -51,13 +51,49 @@ if [[ $path == auto ]]; then
   fi
 fi
 seqs=${QWEN4_MAX_NUM_SEQS-1}
+hybrid=${QWEN4_HYBRID-0}
+[[ $hybrid == 0 || $hybrid == 1 ]] || { echo "QWEN4_HYBRID must be 0 or 1" >&2; exit 2; }
+if [[ $hybrid == 1 ]]; then
+  [[ $path == tp2 && $tp == 2 && ${QWEN4_PREFILL-p96} == p96 ]] ||
+    { echo "QWEN4_HYBRID requires TP2 P96" >&2; exit 2; }
+  cache_mib=${QWEN4_PLE_CACHE_MIB-64}
+  short_graph=${QWEN4_SHORT_GRAPH-1}
+  shared_slots=${QWEN4_QSA_SHARED_SLOTS-0}
+  qsa_buckets=${QWEN4_QSA_BUCKETS-}
+  draft_reduce=${QWEN4_TP2_DRAFT_REDUCE-0}
+  [[ $shared_slots =~ ^[01]$ && $draft_reduce =~ ^[01]$ ]] ||
+    { echo "QWEN4_QSA_SHARED_SLOTS and QWEN4_TP2_DRAFT_REDUCE must be 0 or 1" >&2; exit 2; }
+  case "$qsa_buckets" in
+    ""|16384|65536|131072|16384,65536|16384,131072|65536,131072) ;;
+    *) echo "QWEN4_QSA_BUCKETS expects up to two increasing limits from 16384,65536,131072" >&2; exit 2 ;;
+  esac
+  [[ $short_graph == 1 || ( -z $qsa_buckets && $shared_slots == 0 ) ]] ||
+    { echo "QSA buckets and shared slots require QWEN4_SHORT_GRAPH=1" >&2; exit 2; }
+  [[ $cache_mib =~ ^(0|[1-9][0-9]{0,2})$ && $cache_mib -le 512 ]] ||
+    { echo "QWEN4_PLE_CACHE_MIB must be 0..512" >&2; exit 2; }
+  [[ $short_graph == 0 || $short_graph == 1 ]] ||
+    { echo "QWEN4_SHORT_GRAPH must be 0 or 1" >&2; exit 2; }
+  case "${QWEN4_HYBRID_CONTEXT-393216}" in
+    262144) tp2_len=262145; tp2_blocks=240 ;;
+    393216) tp2_len=393217; tp2_blocks=354 ;;
+    *) echo "QWEN4_HYBRID_CONTEXT must be 262144 or 393216" >&2; exit 2 ;;
+  esac
+else
+  tp2_len=262145
+  tp2_blocks=240
+  if [[ -v QWEN4_PLE_CACHE_MIB || -v QWEN4_SHORT_GRAPH || -v QWEN4_HYBRID_CONTEXT ||
+        -v QWEN4_QSA_BUCKETS || -v QWEN4_QSA_SHARED_SLOTS || -v QWEN4_TP2_DRAFT_REDUCE ]]; then
+    echo "Hybrid options require QWEN4_HYBRID=1" >&2; exit 2
+  fi
+fi
 ple_indices=${QWEN4_PLE_INDICES-exact}
 [[ $ple_indices == checkpoint || $ple_indices == exact ]] ||
   { echo "QWEN4_PLE_INDICES must be checkpoint or exact" >&2; exit 2; }
 ple_lookup=${QWEN4_PLE_LOOKUP-prefetch}
 case "$ple_lookup" in
   legacy|mapped|prefetch|window) ;;
-  *) echo "QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch or window" >&2; exit 2 ;;
+  direct) [[ $hybrid == 1 ]] || { echo "Direct PLE requires QWEN4_HYBRID=1" >&2; exit 2; } ;;
+  *) echo "QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch, window or direct" >&2; exit 2 ;;
 esac
 qsa_metadata=${QWEN4_QSA_METADATA-native}
 [[ $qsa_metadata == native || ( $qsa_metadata == device && $path == generic ) ]] ||
@@ -156,9 +192,13 @@ if [[ $path == tp2 && $tp == 2 ]]; then
     p96|p96-base|p101) ;;
     *) echo "TP2 requires QWEN4_PREFILL=p96, p96-base or p101" >&2; exit 2 ;;
   esac
+  tp2_spec='{"method":"mtp","num_speculative_tokens":1}'
+  if [[ $hybrid == 1 && $draft_reduce == 1 ]]; then
+    tp2_spec='{"method":"mtp","num_speculative_tokens":1,"use_local_argmax_reduction":true}'
+  fi
   profile=(--compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[2]}'
-           --speculative-config '{"method":"mtp","num_speculative_tokens":1}'
-           --num-gpu-blocks-override 240 --max-model-len 262145 --max-num-batched-tokens 4096)
+           --speculative-config "$tp2_spec"
+           --num-gpu-blocks-override "$tp2_blocks" --max-model-len "$tp2_len" --max-num-batched-tokens 4096)
 elif [[ $path == generic ]]; then
   hc=${QWEN4_HC-torch}
   [[ $hc == torch || $hc == fused ]] || { echo "QWEN4_HC must be torch or fused" >&2; exit 2; }
@@ -245,6 +285,7 @@ check_files "Model metadata" "$model" "$configs/model.sha256"
 checks=(--size-only --tp "$tp")
 if [[ $ep == 1 ]]; then checks+=(--ep); fi
 if [[ $path == generic ]]; then checks+=(--max-model-len "$length"); fi
+if [[ $hybrid == 1 ]]; then checks+=(--max-model-len "$tp2_len"); fi
 python3 scripts/internal/weights.py "$model" "${checks[@]}"
 # Generate indices only after validating the degree against the pinned model.
 devices=${QWEN4_DEVICES-$(seq -s, 0 "$((tp - 1))")}
@@ -307,6 +348,18 @@ if [[ $prefill == p101 ]]; then
     { echo "P101 requires a build with CANN_OPS_TRANSFORMER. See docs/deployment.md" >&2; exit 1; }
 fi
 check_pinned_image
+if [[ $ple_lookup == direct ]]; then
+  # 使用服务镜像的原生编译器构建主机读表库，不需要 NPU 设备或额外的第三方库。
+  ple_src="$PWD/vllm_ascend/_310p/models/qwen4_exp/ple_ssd.c"
+  ple_build=$(mktemp -d "$PWD/build/ple-ssd.XXXXXXXX")
+  docker run --rm --pull=never --runtime runc --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --user "$(id -u):$(id -g)" --tmpfs /tmp:rw,size=64m \
+    -v "$ple_src:/ple_ssd.c:ro" -v "$ple_build:/out" --entrypoint gcc "$image" \
+    -std=c11 -Wall -Wextra -Werror -O3 -fPIC -shared /ple_ssd.c -o /out/ple_ssd.so
+  test -s "$ple_build/ple_ssd.so"
+  mv -f "$ple_build/ple_ssd.so" "$PWD/build/ple_ssd.so"
+  rmdir "$ple_build"
+fi
 mounts=(-v "$artifacts:/qwen4-artifacts.sha256:ro" -v "$moe:/qwen4-moe.sha256:ro"
         -v "$model:/models:ro" -v "$out/hc:/hc:ro"
         -v "$out/model.py:$vllm_pkg/models/qwen4_exp/amd/model.py:ro")
@@ -349,11 +402,22 @@ params=(--rm --pull=never --runtime=ascend --shm-size=16g --cpus="$(docker_cpu_l
         -e QWEN4_PATH="$path" -e QWEN4_TP="$tp" -e QWEN4_PREFILL="$prefill"
         -e QWEN4_PLE_INDICES="$ple_indices" -e QWEN4_PLE_LOOKUP="$ple_lookup"
         "${mounts[@]}")
+if [[ $ple_lookup == direct ]]; then
+  params+=(-v "$PWD/build/ple_ssd.so:/ple_ssd.so:ro")
+fi
 if [[ $ple_indices == checkpoint ]]; then
   echo "Warning: using rounded PLE indices for historical comparisons. This changes lookup rows." >&2
 fi
 if [[ $path == tp2 ]]; then
   params+=(-e P29_BATCH=1)
+  if [[ $hybrid == 1 ]]; then
+    echo "Hybrid TP2: slots=$tp2_len blocks=$tp2_blocks PLE=$cache_mib MiB/rank short_graph=$short_graph" >&2
+    params+=(-e VLLM_310P_HYBRID=1 -e VLLM_310P_PLE_CACHE_MIB="$cache_mib"
+             -e VLLM_310P_SHORT_GRAPH="$short_graph")
+    if [[ -n $qsa_buckets ]]; then params+=(-e QWEN4_QSA_BUCKETS="$qsa_buckets"); fi
+    if [[ $shared_slots == 1 ]]; then params+=(-e QWEN4_QSA_SHARED_SLOTS=1); fi
+    if [[ $draft_reduce == 1 ]]; then params+=(-e QWEN4_TP2_DRAFT_REDUCE=1); fi
+  fi
 else
   params+=(-e QWEN4_QSA="$qsa")
   if [[ $hc == fused ]]; then

@@ -34,7 +34,7 @@ def shortlist(x, packed, scales, rows):
     return torch.full_like(approx, float("-inf")).scatter_(1, ids, exact)
 
 
-def install(draft,target):
+def install(draft, target, *, local_argmax=False):
     import torch
     if draft is target:
         raise ValueError('draft must be distinct')
@@ -42,6 +42,8 @@ def install(draft,target):
     processor=draft.logits_processor
     if head.tp_size!=2 or processor.org_vocab_size!=248320:
         raise ValueError('unexpected vocabulary sharding')
+    if local_argmax and not callable(getattr(processor, "get_top_tokens", None)):
+        raise RuntimeError("TP2 草稿局部归约需要 vLLM 的 get_top_tokens")
     # Preserve the shared NZ weight. Only the draft proxy sees this ND replica.
     host = head.weight.detach().cpu().contiguous()
     packed, scales = pack(host)
@@ -63,13 +65,36 @@ def install(draft,target):
     if head.quant_method is not method:
         raise RuntimeError('shared head changed')
 
+    def can_rerank(hidden_states):
+        return (hidden_states.shape == (1, 2048) and hidden_states.dtype == torch.float16
+                and getattr(processor, "head_dtype", None) in (None, torch.float16))
+
     def compute_logits(hidden_states,spec_step_idx=0):
-        if (spec_step_idx!=0 or hidden_states.shape!=(1,2048) or hidden_states.dtype!=torch.float16
-                or getattr(processor,'head_dtype',None) not in (None,torch.float16)):
+        if spec_step_idx != 0 or not can_rerank(hidden_states):
             return original(hidden_states,spec_step_idx)
         return processor(proxy,hidden_states)
 
     draft.compute_logits=compute_logits
+    if not local_argmax:
+        return
+
+    reported = False
+
+    def get_top_tokens(hidden_states):
+        nonlocal reported
+        # K=1 只有第 0 步。非常规输入继续使用原来的整词表投影和贪心选择。
+        if not can_rerank(hidden_states):
+            return original(hidden_states, 0).argmax(dim=-1)
+        # 代理仍先做 INT8 本地初选和 FP16 原权重复排。保留按词号排列的
+        # 分片，确保并列时先选最小本地词号，再选最小分片。vLLM 负责屏蔽
+        # 填充、加全局偏移，每芯只交换分数和全局词号两个 FP32 标量。
+        ids = processor.get_top_tokens(proxy, hidden_states)
+        if not reported:
+            print(f"QWEN4_TP2_DRAFT_REDUCE topk=32 device={ids.device.type}", flush=True)
+            reported = True
+        return ids
+
+    draft.get_top_tokens = get_top_tokens
 
 
 _tail = ContextVar("qwen4_draft_tail", default=None)

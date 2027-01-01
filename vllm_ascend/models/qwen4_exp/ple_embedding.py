@@ -38,9 +38,14 @@ GIB = 1 << 30
 class _DecodeRows:
     """Read small 310P batches and optionally hint the bulk loader reads."""
 
-    def __init__(self, checkpoint, prefetch, *, bulk=False):
+    def __init__(self, checkpoint, prefetch, *, bulk=False, direct=False):
+        from threading import Lock
+
+        self._cache_lock = Lock()
+        self.direct = None
         self.bulk = bulk
         self.views = [None] * len(checkpoint.shards)
+        self.cache_tags = self.cache_bits = None
         self.hints = None
         self.files = {}
         self.row_bytes = checkpoint.width * 2
@@ -49,9 +54,32 @@ class _DecodeRows:
                 self.hints = self._offsets(checkpoint)
             except (OSError, KeyError, ValueError, TypeError):
                 self._disable_hints()
+        if direct:
+            try:
+                from vllm_ascend._310p.models.qwen4_exp.ple_ssd import DirectRows
+
+                self.direct = DirectRows(checkpoint, self.hints)
+                print("PLE_SSD_READY", len(self.direct.files), flush=True)
+            except (OSError, ImportError, AttributeError) as exc:
+                print("PLE_SSD_FALLBACK init", type(exc).__name__, getattr(exc, "errno", None), flush=True)
+
+    def init_cache(self, checkpoint):
+        # 每个 310P worker 只有一张 PLE 表。预算同时包含 BF16 数据和全局行号。
+        value = os.getenv("VLLM_310P_PLE_CACHE_MIB", "0")
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError("VLLM_310P_PLE_CACHE_MIB 必须是非负整数")
+        slots = min(checkpoint.rows, (int(value) << 20) // (self.row_bytes + 8))
+        if not slots or self.cache_tags is not None:
+            return
+        from mmap import PAGESIZE
+        self._page_size = PAGESIZE
+        self.cache_bits = np.empty((slots, checkpoint.width), dtype=np.int16)
+        self.cache_tags = np.full(slots, -1, dtype=np.int64)
+        self._calls = self._hits = self._requests = 0
+        print("HYBRID_PLE_BYTES", self.cache_bits.nbytes + self.cache_tags.nbytes, flush=True)
 
     def _offsets(self, checkpoint):
-        # The offsets are only hints. Values are always read through safetensors.
+        # 同一套已校验的分片字节范围用于预读提示和 SSD 直接读取。
         headers = {}
         hints = []
         for path, key, left, right in checkpoint.shards:
@@ -76,8 +104,14 @@ class _DecodeRows:
         self.files.clear()
 
     def close(self):
-        self.views.clear()
-        self._disable_hints()
+        # ctypes 在等待磁盘时会释放 GIL，必须等本批读完再回收 AIO 上下文和缓冲区。
+        with self._cache_lock:
+            if self.direct is not None:
+                self.direct.close()
+                self.direct = None
+            self.cache_tags = self.cache_bits = None
+            self.views.clear()
+            self._disable_hints()
 
     def hint_rows(self, shard, rows):
         # Each hint covers a requested row only. Do not fetch the intervening
@@ -89,9 +123,83 @@ class _DecodeRows:
         except OSError:
             self._disable_hints()
 
-    def read(self, checkpoint, ids, vocab_start, vocab_end, dtype):
+    def _view(self, checkpoint, shard):
+        if self.views[shard] is None:
+            path, key, _, _ = checkpoint.shards[shard]
+            handle = checkpoint._cpu_shard_files.get(path)
+            if handle is None:
+                handle = safe_open(path, framework="pt", device="cpu")
+                checkpoint._cpu_shard_files[path] = handle
+            view = handle.get_tensor(key).view(torch.int16).numpy()
+            view.flags.writeable = False
+            self.views[shard] = view
+        return self.views[shard]
+
+    def _hint_misses(self, indices):
+        # 同一文件按偏移合并相邻行和同页请求，不跨过中间未请求的页。
+        ranges = []
+        for _, shard, row in indices:
+            fd, base = self.hints[shard]
+            ranges.append((fd, base + row * self.row_bytes))
+        ranges.sort()
+        fd, start = ranges[0]
+        end = start + self.row_bytes
+        try:
+            for file_id, offset in ranges[1:]:
+                if file_id != fd or (offset > end and offset // self._page_size != (end - 1) // self._page_size):
+                    os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_WILLNEED)
+                    fd, start = file_id, offset
+                end = offset + self.row_bytes
+            os.posix_fadvise(fd, start, end - start, os.POSIX_FADV_WILLNEED)
+        except OSError:
+            self._disable_hints()
+
+    def _read_cached(self, checkpoint, bits, flat, owned):
+        # 直接映射，命中时无需定位分片、发预取或逐行访问映射文件。
+        keys = flat[owned]
+        slots = keys % len(self.cache_tags)
+        hits = self.cache_tags[slots] == keys
+        self._calls += 1
+        self._requests += keys.size
+        self._hits += int(np.count_nonzero(hits))
+        if self._calls in (128, 512, 2048, 4096, 8192):
+            # 仅记录总数，不输出用户的词表行号或文本。
+            print("HYBRID_PLE_HITS", self._calls, self._hits, self._requests, flush=True)
+        if hits.all():
+            bits[owned] = self.cache_bits[slots]
+            return
+        # 先取走所有命中行，再替换槽位。同批冲突行和重复行均从本批独立结果回填。
+        if hits.any():
+            bits[owned[hits]] = self.cache_bits[slots[hits]]
+            owned = owned[~hits]
+            keys = flat[owned]
+        # 最多 128 个行号。相同 key 只读一次，直接写到输出，省去额外的临时行矩阵。
+        missing = keys.tolist()
+        positions = dict(zip(missing, owned.tolist()))
+        unique = list(positions)
+        shards = np.searchsorted(checkpoint._cpu_shard_ends, unique, side="right")
+        indices = [(key, s, key - checkpoint.shards[s][2]) for key, s in zip(unique, shards.tolist())]
+        if self.hints is not None:
+            self._hint_misses(indices)
+        for key, shard, row in indices:
+            pos = positions[key]
+            bits[pos] = self._view(checkpoint, shard)[row]
+            slot = key % len(self.cache_tags)
+            self.cache_bits[slot] = bits[pos]
+            self.cache_tags[slot] = key
+        if len(unique) != len(missing):
+            for pos, key in zip(owned.tolist(), missing):
+                if pos != positions[key]:
+                    bits[pos] = bits[positions[key]]
+
+    def read(self, checkpoint, ids, vocab_start, vocab_end, dtype, *, cacheable=False):
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
         owned = np.flatnonzero((flat >= max(0, vocab_start)) & (flat < min(checkpoint.rows, vocab_end)))
+        bits = np.zeros((flat.size, checkpoint.width), dtype=np.int16)
+        if cacheable and self.cache_tags is not None:
+            with self._cache_lock:
+                self._read_cached(checkpoint, bits, flat, owned)
+            return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, checkpoint.width)
         shard_ids = np.searchsorted(checkpoint._cpu_shard_ends, flat[owned], side="right")
         indices = [(pos, s, flat[pos] - checkpoint.shards[s][2]) for pos, s in zip(owned, shard_ids)]
         if self.hints is not None:
@@ -104,17 +212,8 @@ class _DecodeRows:
                 self._disable_hints()
 
         # Use int16 views only to copy BF16 bits. Cast the assembled batch once.
-        bits = np.zeros((flat.size, checkpoint.width), dtype=np.int16)
         for pos, s, row in indices:
-            if self.views[s] is None:
-                path, key, _, _ = checkpoint.shards[s]
-                handle = checkpoint._cpu_shard_files.get(path)
-                if handle is None:
-                    handle = safe_open(path, framework="pt", device="cpu")
-                    checkpoint._cpu_shard_files[path] = handle
-                self.views[s] = handle.get_tensor(key).view(torch.int16).numpy()
-                self.views[s].flags.writeable = False
-            bits[pos] = self.views[s][row]
+            bits[pos] = self._view(checkpoint, s)[row]
         return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, checkpoint.width)
 
 
@@ -177,10 +276,29 @@ class PLECheckpoint:
         digest.update(self.prefix.encode())
         self.identity = digest.hexdigest()
 
-    def lookup_cpu(self, ids, vocab_start, vocab_end, dtype):
+    def lookup_cpu(self, ids, vocab_start, vocab_end, dtype, *, cacheable=False):
         """Read only the rows owned by this ETP rank from the mapped checkpoint."""
+        reader = self._decode_rows
+        if reader is not None and reader.direct is not None:
+            with reader._cache_lock:
+                if reader.direct is not None:
+                    flat_np = ids.to(device="cpu", dtype=torch.int64).reshape(-1).numpy()
+                    owned = np.flatnonzero((flat_np >= max(0, vocab_start)) & (flat_np < min(self.rows, vocab_end)))
+                    bits = np.zeros((flat_np.size, self.width), dtype=np.int16)
+                    # 预填充和解码共享原始 BF16 行。图捕获的占位行不挤占热缓存。
+                    keep = cacheable or flat_np.size > 128
+                    try:
+                        bits[owned] = reader.direct.gather(flat_np[owned], reader.cache_tags if keep else None,
+                                                          reader.cache_bits if keep else None)
+                    except OSError as exc:
+                        # 任何短读或 I/O 错误均丢弃整批临时结果，转回原始分片读取。
+                        reader.direct.close()
+                        reader.direct = None
+                        print("PLE_SSD_FALLBACK read", exc.errno, flush=True)
+                    else:
+                        return torch.from_numpy(bits).view(torch.bfloat16).to(dtype).view(*ids.shape, self.width)
         if self._decode_rows is not None and ids.numel() <= 128:
-            return self._decode_rows.read(self, ids, vocab_start, vocab_end, dtype)
+            return self._decode_rows.read(self, ids, vocab_start, vocab_end, dtype, cacheable=cacheable)
         flat = ids.to(device="cpu", dtype=torch.int64).reshape(-1)
         output = torch.zeros((flat.numel(), self.width), device="cpu", dtype=dtype)
         flat_np = flat.numpy()
@@ -367,11 +485,12 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
                 raise ValueError("310P PLE requires a local BF16 safetensors table")
             self._cpu_checkpoint = PLECheckpoint(vllm_config.model_config.model)
             lookup = os.getenv("QWEN4_PLE_LOOKUP", "prefetch")
-            if lookup not in ("legacy", "mapped", "prefetch", "window"):
-                raise ValueError("QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch or window")
+            if lookup not in ("legacy", "mapped", "prefetch", "window", "direct"):
+                raise ValueError("QWEN4_PLE_LOOKUP must be legacy, mapped, prefetch, window or direct")
             if lookup != "legacy":
                 self._cpu_checkpoint._decode_rows = _DecodeRows(
-                    self._cpu_checkpoint, lookup in ("prefetch", "window"), bulk=lookup == "window"
+                    self._cpu_checkpoint, lookup in ("prefetch", "window", "direct"),
+                    bulk=lookup in ("window", "direct"), direct=lookup == "direct"
                 )
             self.ple_external_checkpoint_names = self._cpu_checkpoint.weight_names
 
@@ -484,6 +603,8 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
     def init_310p_graph_rows(self, capacity: int, heads: int, device: torch.device) -> None:
         if self._cpu_checkpoint is None:
             raise ValueError("310P Qwen4 ACLGraph requires CPU PLE offload")
+        if self._cpu_checkpoint._decode_rows is not None:
+            self._cpu_checkpoint._decode_rows.init_cache(self._cpu_checkpoint)
         self.use_310p_graph_rows = False
         self.register_buffer(
             "graph_rows_310p",
@@ -491,12 +612,13 @@ class AscendPLEHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
             persistent=False,
         )
 
-    def stage_310p_graph_rows(self, ids: torch.Tensor) -> None:
+    def stage_310p_graph_rows(self, ids: torch.Tensor, *, cacheable: bool = True) -> None:
         rows = self._cpu_checkpoint.lookup_cpu(
             ids,
             self.shard_indices.org_vocab_start_index,
             self.shard_indices.org_vocab_end_index,
             self._cpu_lookup_dtype,
+            cacheable=cacheable,
         )
         self.graph_rows_310p[: rows.shape[0]].copy_(rows)
 

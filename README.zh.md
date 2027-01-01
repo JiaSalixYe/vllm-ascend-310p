@@ -21,6 +21,8 @@
 
 ### 快速开始
 
+如需在 CPU 上缓存 PLE 热行或扩大专用 TP2 的上下文预算，参见[混合推理配置与 ARM64 实测](docs/tp2-hybrid.md)。该功能默认关闭，384K 配置需要额外的 NPU 显存。
+
 在 Linux 主机上进入仓库根目录，选好镜像与 TP 后，在同一个终端操作。执行 `./scripts/prepare.sh --image-ref` 只会打印对应架构的镜像引用。按[部署指南](docs/deployment.md)取得镜像和模型后执行
 
 ```bash

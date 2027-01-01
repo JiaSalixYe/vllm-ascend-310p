@@ -8,9 +8,11 @@ import urllib.request
 parser = argparse.ArgumentParser()
 parser.add_argument("--prompt", type=int, default=240)
 parser.add_argument("--output", type=int, default=16)
+parser.add_argument("--hybrid", action="store_true", help="按 384K 的混合版窗口校验输入和输出")
 args = parser.parse_args()
-if min(args.prompt, args.output) < 1 or args.prompt + args.output > 262144:
-    parser.error("Use positive lengths within 262144 total tokens")
+limit = 393216 if args.hybrid else 262144
+if min(args.prompt, args.output) < 1 or args.prompt + args.output > limit:
+    parser.error(f"Use positive lengths within {limit} total tokens")
 data = dict(model="qwen4", prompt=[100 + i % 1000 for i in range(args.prompt)],
             temperature=0, max_tokens=args.output, ignore_eos=True, stream=True,
             stream_options={"include_usage": True})
@@ -18,7 +20,8 @@ request = urllib.request.Request("http://127.0.0.1:8000/v1/completions",
                                  json.dumps(data).encode(), {"Content-Type": "application/json"})
 start = time.monotonic()
 first = last = usage = None
-with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=1800) as response:
+timeout = 2400 if args.hybrid else 1800
+with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout) as response:
     for line in response:
         if not line.startswith(b"data: "):
             continue

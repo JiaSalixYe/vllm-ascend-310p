@@ -13,7 +13,12 @@ from typing import Any
 import numpy as np
 import torch
 import torch_npu
-from vllm_ascend._310p.models.qwen4_exp.execution import DEVICE_QSA_METADATA, OPTIMIZED
+from vllm_ascend._310p.models.qwen4_exp.execution import (
+    DEVICE_QSA_METADATA,
+    OPTIMIZED,
+    TP2_LENGTH_BLOCKS,
+    TP2_PAGE_SIZE,
+)
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.mamba.ops.ssu_dispatch import initialize_mamba_ssu_backend
@@ -949,7 +954,9 @@ class NPUModelRunner310V2(NPUModelRunner):
             kv_cache_config=kv_cache_config,
             max_num_reqs=self.max_num_reqs,
         )
-        self.cudagraph_manager = ModelAclGraphManager310(
+        from vllm_ascend._310p.models.qwen4_exp.hybrid_graph import graph_manager
+
+        self.cudagraph_manager = graph_manager(ModelAclGraphManager310, OPTIMIZED)(
             self.vllm_config,
             self.device,
             cudagraph_mode,
@@ -992,7 +999,7 @@ class NPUModelRunner310V2(NPUModelRunner):
                     if any(isinstance(s,MambaSpec) for s in get_group_layer_layouts(g).values())}
             if not states or any(t.shape[0]!=3 for t in states):
                 raise ValueError('missing compact states')
-            bind_tables(self.block_tables,groups,states)
+            bind_tables(self.block_tables, groups, states, self.max_model_len)
             print('P38_BOUND',len(states),sorted(groups),flush=True)
 
         bind_kv_cache_to_layers(
@@ -1095,14 +1102,18 @@ class NPUModelRunner310V2(NPUModelRunner):
         )
         slot_caches: dict[tuple[Any, ...], Any] = {}
         if OPTIMIZED and self.vllm_config.parallel_config.tensor_parallel_size == 2:
+            blocks = kv_cache_config.num_blocks
+            if self.max_model_len not in TP2_LENGTH_BLOCKS or blocks != TP2_LENGTH_BLOCKS[self.max_model_len]:
+                raise ValueError(f"专用 TP2 的长度和块数不匹配，收到 {self.max_model_len}/{blocks}")
             if (self.max_num_reqs!=1 or self.cache_config.enable_prefix_caching
-                    or self.vllm_config.num_speculative_tokens!=1 or kv_cache_config.num_blocks!=240
+                    or self.vllm_config.num_speculative_tokens!=1
                     or self._needs_kv_cache_zeroing_310p(kv_cache_config)):
-                raise ValueError('P38 requires one uncached K=1 request, 240 blocks')
+                raise ValueError('专用 TP2 要求单请求、关闭前缀缓存、MTP K=1 且无需清零 KV 块')
             states={n for n,s in layer_specs.items() if isinstance(s,MambaSpec)}
             state_groups={layer_group_ids[n] for n in states}
+            # 后端可能为页表补齐列。映射时仅开放请求实际需要的逻辑页数。
             if (state_groups!={2,3,4,5} or self.block_tables.blocks_per_kv_block[1]!=1 or
-                    self.block_tables.block_tables_cpu[1].shape[1]!=228):
+                    self.block_tables.block_tables_cpu[1].shape[1] < cdiv(self.max_model_len, TP2_PAGE_SIZE)):
                 raise ValueError('unexpected QSA table layout')
             if not states or any((layer_group_ids[n] in state_groups)!=(n in states) for n in layer_specs):
                 raise ValueError('P38 expects disjoint recurrent groups')
@@ -1113,13 +1124,13 @@ class NPUModelRunner310V2(NPUModelRunner):
                 if n in states:
                     cost+=3*s.page_size_bytes
                 elif getattr(layer_backends[n],"uses_qsa_page_major_kv_view",False):
-                    if layer_group_ids[n]!=1 or s.block_size!=1152:
+                    if layer_group_ids[n]!=1 or s.block_size!=TP2_PAGE_SIZE:
                         raise ValueError('unexpected P39 KV layout')
-                    cost+=240*2*s.block_size*s.num_kv_heads*s.head_size*get_dtype_size(s.dtype)
+                    cost+=blocks*2*s.block_size*s.num_kv_heads*s.head_size*get_dtype_size(s.dtype)
                 elif layer_backends[n].get_name().startswith("QWEN4_EXP_QSA"):
-                    if (s.num_states==288)!=(layer_group_ids[n]==1):
+                    if (s.num_states==TP2_PAGE_SIZE//4)!=(layer_group_ids[n]==1):
                         raise ValueError('unexpected P39 compressed layout')
-                    cost+=240*s.num_states*s.head_size*get_dtype_size(s.dtype)
+                    cost+=blocks*s.num_states*s.head_size*get_dtype_size(s.dtype)
                 else:
                     raise ValueError('P38 requires QSA caches')
             print('P38_PLAN',len(states),sorted(state_groups),cost,flush=True)
@@ -1802,14 +1813,16 @@ def translate(blocks, start):
     return list(range(1+start,1+start+len(blocks)))
 
 
-def bind_tables(tables,groups,states):
+def bind_tables(tables, groups, states, max_model_len):
+    # 第 0 页为空页。主 KV 与每四个 token 一组的压缩索引共用同一串物理页。
+    page_limit = cdiv(max_model_len, TP2_PAGE_SIZE)
     original=tables.append_block_ids
     def append(req_index,new_block_ids,overwrite):
         if req_index!=0:
             raise ValueError('compact state requires one request')
         ids=list(new_block_ids)
         offset=0 if overwrite else int(tables.num_blocks_np[1,req_index])
-        ids[1]=linear_pages(ids[1],offset)
+        ids[1]=linear_pages(ids[1], offset, page_limit)
         for group in groups:
             start=0 if overwrite else int(tables.num_blocks_np[group,req_index])
             ids[group]=translate(ids[group],start)
@@ -1820,7 +1833,7 @@ def bind_tables(tables,groups,states):
     tables.append_block_ids=append
 
 
-def linear_pages(blocks,start):
-    if start<0 or start+len(blocks)>228 or any(b<=0 for b in blocks):
+def linear_pages(blocks, start, page_limit):
+    if start<0 or start+len(blocks)>page_limit or any(b<=0 for b in blocks):
         raise ValueError(('unsupported main page IDs',start,len(blocks)))
     return list(range(start+1,start+len(blocks)+1))
