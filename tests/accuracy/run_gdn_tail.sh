@@ -16,7 +16,7 @@ check_files "Kernel sources" . "$PWD/configs/kernels.sha256"
 mounts=()
 if [[ $profile_name == release ]]; then
   out=$(realpath -e build/qwen4-release)
-  if [[ $arch == arm64 ]]; then select_built_snapshot "$out/arm64-artifacts-release.build"; fi
+  select_built_snapshot "$out/$arch-artifacts-release.build"
   check_pinned_image
   python3 -B scripts/internal/release.py "$out/ascend"
   verify_release_native "$out"
@@ -25,12 +25,8 @@ else
   check_pinned_image
   out=$(realpath -e build/qwen4-current)
 fi
-if [[ $arch == arm64 ]]; then
-  python3 -B scripts/internal/artifacts.py "$out" "$template" "$child"
-  template="$out/arm64-${template##*/}"
-else
-  check_files "Compiled artifacts" "$out" "$template"
-fi
+python3 -B scripts/internal/artifacts.py "$out" "$template" "$child" "$arch"
+template="$out/$arch-${template##*/}"
 while read -r digest rel; do
   case "$rel" in
     recurrent_gated_delta_rule_v310/*) mounts+=(-v "$out/$rel:$vendor/$rel:ro") ;;

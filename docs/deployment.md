@@ -101,8 +101,9 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。升级后请在目标机上重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。脚本自动选择架构，release 的原生扩展与目标镜像中的原件核对。镜像仍须包含固定提交的源码和 310P 算子编译树。
 
-- **x86-64** 沿用仓库中按镜像固定的编译产物 SHA-256。
-- **ARM64** 使用相同的源码校验。脚本在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录，因此准备时间会更长。后续启动按构建目录内的 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
+- **ARM64 release** 导出源码与原生扩展时，构建容器的 `/out` 临时盘上限提高到 1 GiB，其他配置保持 64 MiB。
+- **x86-64** 继续核对未改动目标的固定 SHA-256。只有 [重编清单](../scripts/internal/artifacts.py) 中的内核及对应 GDN 元数据的二进制摘要允许变化。
+- **两种架构** 都在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，逐文件比较两次摘要。一致后才切换构建目录。启动时按本机构建目录内的 `arm64-*` 或 `amd64-*` 清单与 `.build` 记录核对文件、镜像及源码。`hc_square` 参数和 `row80` 模式已更新，请先重新运行 `./scripts/prepare.sh "$MODEL_DIR"`，不要混用旧二进制或跨机复制记录。
 
 本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。在其他 ARM 实机部署时仍需验证本机驱动、设备通信和推理。
 
@@ -626,11 +627,14 @@ unset QWEN4_MAX_NUM_BATCHED_TOKENS QWEN4_MAX_NUM_SEQS QWEN4_PREFIX_CACHING
 <a id="gdn-tail"></a>
 #### 可选的 GDN 尾段融合
 
-GDN 按 64 个 token 分块处理 Prefill。每条请求的最后一段可能只有 1～63 个 token。设置 `QWEN4_GDN_TAIL=1` 会把这段的逐步递推合成一次算子调用，保留每一步写回 FP16 的舍入顺序。完整块、Decode 和专用 TP2 的计算方式不变。输入长度是 64 的整数倍时，单个完整分块不会触发融合。
+GDN 按 64 个 token 分块处理 Prefill。每条请求的最后一段可能只有 1～63 个 token。设置 `QWEN4_GDN_TAIL=1` 会把这段的逐步递推合成一次算子调用，保留每一步写回 FP16 的舍入顺序。此开关不影响完整分块和 Decode。输入长度是 64 的整数倍时，单个完整分块不会触发融合。
 
 默认关闭，单独开启 `QWEN4_GENERIC_FAST=1` 也不会开启它。请在新终端设置好模型目录和镜像，先按下方命令做预检。确认设备空闲后，去掉 `--check` 启动。
 
 ```bash
+# 专用 TP2，使用现有的 P96 配置
+QWEN4_PATH=tp2 QWEN4_GDN_TAIL=1 ./scripts/serve.sh "$MODEL_DIR" --check
+
 # 单并发
 QWEN4_GENERIC_FAST=1 QWEN4_BATCH_MODE=stable QWEN4_GDN_TAIL=1 \
   ./scripts/serve.sh "$MODEL_DIR" --check
@@ -640,7 +644,7 @@ QWEN4_GENERIC_FAST=1 QWEN4_BATCH_MODE=replay QWEN4_MAX_NUM_SEQS=4 QWEN4_GDN_TAIL
   ./scripts/serve.sh "$MODEL_DIR" --check
 ```
 
-需要通用路径、`QWEN4_HC=fused` 和 `stable` 或 `replay` 批处理模式。上面两组命令均使用通用加速配置提供的融合 HC 和默认 K=1。每芯需有 4、8 或 16 个本地 V 头，Q/K 头数为其一半。图捕获期间或张量形状、类型、对齐不满足要求时保留原计算。多请求按各自的起止位置和状态处理。
+通用路径要求 `QWEN4_HC=fused` 和 `stable` 或 `replay` 批处理模式。上面后两组命令均使用通用加速配置提供的融合 HC 和默认 K=1。每芯需有 4、8 或 16 个本地 V 头，Q/K 头数为其一半。图捕获期间或张量形状、类型、对齐不满足要求时保留原计算。多请求按各自的起止位置和状态处理。
 
 复测时保留相同分块和批处理参数，单独将 `QWEN4_GDN_TAIL` 改为 `0` 并重启。建议先做[无模型算子测试](../tests/accuracy/README.md#gdn-tail-device)，再用前面的四并发套件对照。长文测试可以用 65,319 个输入 token 和 217 个输出 token 的预算，给 64K 上下文保留 39 个 token 的尾段。该用例需要先把服务的 `QWEN4_MAX_MODEL_LEN` 设为 `65536`，并为 KV 缓存预留足够空间。
 
@@ -763,7 +767,8 @@ QWEN4_PATH=generic QWEN4_MODE=graph-mtp QWEN4_MTP_K=2 QWEN4_MTP_ROUTER=rowwise s
 |`QWEN4_GDN_ALIGN`|`0`|`1` 让调度器尽量在 64 个 token 的边界结束中间 Prefill 分块，减少尾部逐行递推。`tail` 在此基础上尽量给最后一块留出至少 129 个 token。每步或每请求的有效上限低于 192 时，`tail` 退回 `1`。两种模式都保留 Decode 和草稿验证逻辑。|
 |`QWEN4_MTP_QSA`|`serial`|`batch` 适用于通用 `graph-mtp`。每组最多四行验证共用一次压缩键读取和索引打分，各行独立判断哪些位置可见。|
 |`QWEN4_QSA_METADATA`|`native`|`device` 仅适用于通用路径。在设备上计算每个 token 属于哪条请求，让同一批中的目标模型层复用缓存写入位置。草稿单独计算。单请求解码图按页刷新行号，每轮重新读取物理页表。重排请求时，原始键的环形缓存只传必需的页号。已在[双芯实测](performance.md#generic-pipe)中核对。设回 `native` 或取消变量即可恢复。|
-|`QWEN4_GDN_TAIL`|`0`|设为 `1` 试用[通用路径 GDN 尾段融合](#gdn-tail)。与控制调度分块的 `QWEN4_GDN_ALIGN` 分开设置。|
+|`QWEN4_GDN_TAIL`|`0`|设为 `1` 试用[专用 TP2 或通用路径 GDN 尾段融合](#gdn-tail)。与控制调度分块的 `QWEN4_GDN_ALIGN` 分开设置。|
+|`QWEN4_HC_PARTIAL`|`0`|专用 TP2 或融合 HC 路径可设为 `1`，分组计算均方以缩小临时张量。会改变浮点求和顺序，需单独评估精度。|
 |`QWEN4_BATCH_MODE`|`native`|`replay` 让短请求的并发校验与图回放保留相同的尾组位置。`stable` 减少更换 K 或合批时的舍入差异。它在 NPU 上调整 W8A8 专家投影的行数、共享专家门控的累加方式、PLE 点积的分组和 QSA 的 Softmax 宽度。会增加计算和临时显存。建议先用 `mtp-tail` 对照关闭 MTP 时的输出，再用 `concurrent` 和 `mtp-overlap` 比较短题与长文续写。|
 
 输入 5137 个 token、每步预算 1024 时，单独运行的 `1` 模式通常分成 5 × 1024 + 17。`tail` 改为 4 × 1024 + 896 + 145，避免最后 17 个 token 单独进入小批量专家投影。它只调整分块位置，不填充输入。原来只剩 1 个 token 的尾块保留原样，以便复用 Decode 路径。并发时可能把剩余预算不足的请求推迟到下一步，首个请求仍能推进。分块变化可能改变候选概率，不能保证所有请求逐位相同。
@@ -908,9 +913,9 @@ npu-smi info
 - **镜像无法找到或缺少 ccec、算子生成脚本**。检查镜像 ID 和架构。需要包含编译树的指定镜像。不要跳过摘要校验。
 - **插件报 `has no attribute 'register'`**。本仓库的 `vllm_ascend/` 只含适配文件，没有顶层入口。真正的入口来自固定源码的 `vllm_ascend/__init__.py`。检查是否指定了错误的 `VLLM_ASCEND_SRC`，还原修改过的镜像配置和校验脚本，按[源码准备步骤](#release-源码如何准备)重新准备。
 - **release 缺少 `__init__.py` 或报 `NoneType ... origin`**。正确入口是 `build/qwen4-release/ascend/__init__.py`。若先前忽略了校验失败，恢复原脚本并执行完整的 `./scripts/prepare.sh "$MODEL_DIR"`。请勿手工补空文件。
-- **已经完整准备过，后来入口丢了**。在仓库根目录设置 `export QWEN4_IMAGE=release`，确认 `VLLM_ASCEND_SRC` 指向固定源码根目录，默认使用 `build/vllm-ascend-7cb14fdba`。运行 `./scripts/serve.sh "$MODEL_DIR" --check`。若入口缺失、为空、误建成目录，或旧版 ARM64 构建缺少镜像记录，检查和正常启动都会尝试一次离线重建。新目录通过包、原生扩展和算子校验后才切换链接。重建失败会保留旧目录并停止。若 `build/qwen4-release` 是普通目录而非脚本生成的链接，先将它移到别处保留备份，再重新准备。
+- **已经完整准备过，后来入口丢了**。在仓库根目录设置 `export QWEN4_IMAGE=release`，确认 `VLLM_ASCEND_SRC` 指向固定源码根目录，默认使用 `build/vllm-ascend-7cb14fdba`。运行 `./scripts/serve.sh "$MODEL_DIR" --check`。若入口缺失、为空、误建成目录，或旧版构建缺少镜像记录，检查和正常启动都会尝试一次离线重建。新目录通过包、原生扩展和算子校验后才切换链接。重建失败会保留旧目录并停止。若 `build/qwen4-release` 是普通目录而非脚本生成的链接，先将它移到别处保留备份，再重新准备。
 - **原生扩展不匹配**。如果看到 `Python ABI` 或 `ELF architecture` 报错，请核对镜像架构、镜像版本和容器中的 Python。不要复制其他机器的扩展文件。选用受支持的本机镜像重新准备。
-- **多项校验失败**。先看第一项的文件名和阶段。`Overlay sources` 与 `Kernel sources` 对应仓库文件，检查分支、文件完整性和换行符。`Model metadata` 对应模型快照。`Compiled artifacts` 或 `ARM64 artifact check` 对应本机构建结果，确认镜像与构建目录匹配后重新准备。不要跳过检查或用失败产物改写仓库清单。
+- **多项校验失败**。先看第一项的文件名和阶段。`Overlay sources` 与 `Kernel sources` 对应仓库文件，检查分支、文件完整性和换行符。`Model metadata` 对应模型快照。`Compiled artifacts` 或 `Native artifact check` 对应本机构建结果，确认镜像与构建目录匹配后重新准备。不要跳过检查或用失败产物改写仓库清单。
 - **模型 SHA 不同**。核对 revision、索引、分词器和模型文件来源。先取得相同版本，避免覆盖已验证目录。
 - **找不到 /hc 或设备算子**。重新构建并从仓库根目录运行启动脚本，核对容器只读挂载。不要直接执行裸 `vllm serve`。
 - **OOM、HCCL 或设备占用错误**。先确认服务退出、所选芯片空闲、容器 runtime 和 cgroup 限制生效。不要并行启动第二份实例。

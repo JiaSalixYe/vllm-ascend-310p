@@ -50,7 +50,7 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 
 #### 12 月 25 日 · 可选的 GDN 尾段融合
 
-升级后请重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。通用路径可用 [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) 开启融合，默认关闭。专用 TP2 沿用原计算路径。
+HC 内核接口已更新，升级后请重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。专用 TP2 和通用路径均可用 [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail) 开启融合，默认关闭。另见后续 [ARM64 常规算子对照](docs/taishan-2280-arm64.md#常规算子对照)。
 
 双 310P3 在 [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266) 上对比开关，103 token 单请求首包从 0.435 秒降至 0.349 秒，四条 52 token 请求的平均首包从 0.862 秒降至 0.463 秒。两条路径共 103 对请求的输出一致。专用 TP2 的 Decode 比上一公开版低 0.57%～1.82%。[完整对照与已知精度问题](docs/performance.md#gdn-tail)
 

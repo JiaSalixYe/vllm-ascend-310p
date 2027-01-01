@@ -202,6 +202,8 @@ public:
         gmMask.SetGlobalBuffer((__gm__ ElementMask *)(user + maskWorkspaceOffset));
 
         cubeBlockScheduler.Init(cu_seqlens, chunk_offsets, tiling);
+        // 固定版调度器会把这个保留字段复制到每个任务，但未初始化它。不能用它判断序列。
+        cubeBlockScheduler.batchIdx = 0;
     }
 
     __aicore__ inline void Process() {
@@ -217,6 +219,28 @@ public:
             AscendC::Duplicate<float>(maskUbTensor[row * 64], 0.0f, lanes, 1, 1, 8);
         }
         AscendC::PipeBarrier<PIPE_V>();
+    }
+
+    __aicore__ inline uint32_t RawQKOffset(const GDNFwdOOffsets& current, bool havePrevious) {
+        // 仅处理已核对的单序列 TP2 布局。首轮另一槽尚未填充，不能读取。
+        constexpr uint32_t rows = 64;
+        if (!havePrevious || PING_PONG_STAGES != 2 ||
+            !std::is_same<INPUT_TYPE, half>::value || !std::is_same<WORKSPACE_TYPE, float>::value ||
+            shapeBatch != 1 || tokenBatch != 1 || kNumHead != 8 || vNumHead != 16 ||
+            kHeadDim != 128 || vHeadDim != 128 || chunkSize != rows || current.blockTokens != rows ||
+            current.headIdx >= vNumHead || (current.headIdx & 1u) == 0) {
+            return current.attnWorkOffset;
+        }
+
+        // 上游调度器给每核的偶、奇 V 头依次分配槽 1、0。仅偶头生成的原始 QK 可复用。
+        const auto& previous = cubeBlockScheduler.GetCube23Offsets();
+        const uint32_t base = AscendC::GetBlockIdx() * PING_PONG_STAGES * rows * rows;
+        if (previous.blockTokens == rows && previous.headIdx + 1 == current.headIdx &&
+            previous.chunkIdx == current.chunkIdx && previous.qkOffset == current.qkOffset &&
+            previous.attnWorkOffset == base + rows * rows && current.attnWorkOffset == base) {
+            return previous.attnWorkOffset;
+        }
+        return current.attnWorkOffset;
     }
 
     __aicore__ inline void ProcessUnifiedCore() {
@@ -241,26 +265,29 @@ public:
             if (cubeBlockScheduler.isRunning) {
                 // CUBE1: attn = q @ k.T
                 GDNFwdOOffsets& cube1Offsets = cubeBlockScheduler.GetCube1Offsets();
-                auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
-                auto tensorQ = tla::MakeTensor(gmQ[cube1Offsets.qkOffset], qLayout, Catlass::Arch::PositionGM{});
-                auto tensorK = tla::MakeTensor(gmK[cube1Offsets.qkOffset], kLayout, Catlass::Arch::PositionGM{});
-                auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[cube1Offsets.attnWorkOffset], attenLayout, Catlass::Arch::PositionGM{});
-                GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
-                auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
-                auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
-                auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
-                blockMmadQK.preSetFlags();
-                blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
-                blockMmadQK.finalWaitFlags();
+                const uint32_t rawOffset = RawQKOffset(cube1Offsets, needRun);
+                if (rawOffset == cube1Offsets.attnWorkOffset) {
+                    auto attenLayout = tla::MakeLayout<ElementAtten, LayoutAtten>(coreNum * chunkSize * PING_PONG_STAGES, cube1Offsets.blockTokens);
+                    auto tensorQ = tla::MakeTensor(gmQ[cube1Offsets.qkOffset], qLayout, Catlass::Arch::PositionGM{});
+                    auto tensorK = tla::MakeTensor(gmK[cube1Offsets.qkOffset], kLayout, Catlass::Arch::PositionGM{});
+                    auto tensorAttn = tla::MakeTensor(gmAttnWorkspace[rawOffset], attenLayout, Catlass::Arch::PositionGM{});
+                    GemmCoord cube1Shape{cube1Offsets.blockTokens, cube1Offsets.blockTokens, kHeadDim};
+                    auto tensorBlockQ = GetTile(tensorQ, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.k()));
+                    auto tensorBlockK = GetTile(tensorK, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.k(), cube1Shape.n()));
+                    auto tensorBlockAttn = GetTile(tensorAttn, tla::MakeCoord(0, 0), tla::MakeShape(cube1Shape.m(), cube1Shape.n()));
+                    blockMmadQK.preSetFlags();
+                    blockMmadQK(tensorBlockQ, tensorBlockK, tensorBlockAttn, cube1Shape);
+                    blockMmadQK.finalWaitFlags();
+                }
 
-                // Re-init causal mask after cube (cube overwrites UB[0])
+                // 上一轮的后处理也会改写 UB[0]。即使复用原始 QK，也要独立生成掩码和门控结果。
                 InitCausalMask();
 
                 // VEC1: qkmask epilogue
                 EpilogueGDNFwdOQkmask epilogueGDNFwdOQkmask(resource);
                 epilogueGDNFwdOQkmask(
                     gmAftermaskWorkspace[cube1Offsets.attnWorkOffset],
-                    gmG[cube1Offsets.gOffset], gmAttnWorkspace[cube1Offsets.attnWorkOffset], gmMask,
+                    gmG[cube1Offsets.gOffset], gmAttnWorkspace[rawOffset], gmMask,
                     chunkSize, cube1Offsets.blockTokens, kHeadDim, vHeadDim, pingpongFlag,
                     cube1Offsets.batchIdx, cube1Offsets.headIdx, cube1Offsets.chunkIdx
                 );

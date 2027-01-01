@@ -1376,7 +1376,7 @@ class PrecisionTest(unittest.TestCase):
                         if enabled is not None:
                             os.environ["QWEN4_GDN_TAIL"] = enabled
                         flags = runpy.run_path(execution.__file__)
-                        expected = path == "generic" and mode in ("stable", "replay") and enabled == "1"
+                        expected = (path == "tp2" or mode in ("stable", "replay")) and enabled == "1"
                         self.assertIs(flags["FUSED_GDN_TAIL"], expected)
 
     def test_gdn_tail_fallback(self):
@@ -1556,7 +1556,7 @@ class QSATest(unittest.TestCase):
             with patch.dict(os.environ, QWEN4_PREFILL=mode), prefill.target_scope():
                 self.assertEqual(prefill.moe_enabled(), mode == "p101")
                 self.assertEqual(prefill.row_hc(1920), mode != "p96-base")
-                self.assertFalse(prefill.row_hc(1024))
+                self.assertEqual(prefill.row_hc(1024), mode != "p96-base")
                 self.assertEqual(prefill.tile_mode(4096, 8192, 0, 4096), "pipe53")
                 self.assertEqual(prefill.tile_mode(65536, 69632, 0, 4096), "shared")
                 with patch.object(prefill, "_kernel", return_value=lambda *args: None):
@@ -1784,6 +1784,48 @@ class QSATest(unittest.TestCase):
                                             (128, 2048, 2048), (128, 65568, 2048), (128, 4096, 1024)):
                     self.assertFalse(g._pipe_layout(q, q, k, v, rows, total, budget))
                 self.assertFalse(g._pipe_layout(q, q, k.float(), v, len(q), length, 2048))
+
+    def test_tp2_sparse_tail_matches_dense_selection(self):
+        # 只给 Q、K 的第一维赋值，让稀疏内核替身按索引乘标量，与旧路径的真实稠密乘法对照。
+        n, history = 128, 16384
+        positions = torch.arange(history, history+n)
+        pages = (history+n+1151)//1152 + 1
+        raw = NS(num_actual_tokens=n, logical_positions=positions, query_start_loc=torch.tensor([0, n]))
+        main = NS(slot_mapping=1152+positions)
+        cache = [torch.zeros(pages, 1152, 1, 256, dtype=torch.float16) for _ in range(2)]
+        flat = cache[0][1:].view(-1, 1, 256)
+        flat[:, 0, 0] = (torch.arange(len(flat)) % 97 - 48).half() / 16
+        keys = flat[positions]
+        query = torch.zeros(n, 8, 256, dtype=torch.float16)
+        query[..., 0] = torch.arange(1, 9).half()
+        rng = torch.Generator().manual_seed(310)
+        grouped = torch.randn(pages, 288, 1, 128, generator=rng).half()
+        iq = torch.randn(n, 1, 128, generator=rng).half()
+        indexer = NS(compress_ratio=4, compressed_key_cache=NS(kv_cache=grouped))
+        calls = []
+
+        def sparse(q, k, groups):
+            slots = (groups[:, :516, None]*4 + torch.arange(4)).flatten(1)
+            return q.view(32, 8, 256)[:, :, :1] * k[slots, 0, 0][:, None]
+
+        def pv(mode, probs, values, groups, out):
+            calls.append((mode, groups, probs))
+
+        with patch.object(impl, "_update_indexer", return_value=(iq, grouped)), \
+                patch.object(draft, "query_start", return_value=n-32), \
+                patch.object(prefill, "pack_pages", side_effect=lambda x, length: x[:length]), \
+                patch.object(prefill, "sparse_qk", side_effect=sparse) as qk, patch.object(prefill, "apply_pv", pv):
+            for profile in ("p96-base", "p96"):
+                with patch.dict(os.environ, QWEN4_PREFILL=profile), prefill.target_scope():
+                    impl.sparse_paged_qsa(indexer, iq, positions, query, keys, keys, cache,
+                                          torch.empty_like(query), main, raw, None, 0.0625, 2048)
+        qk.assert_called_once()
+        (old_mode, old_ids, old), (mode, ids, probs) = calls
+        self.assertEqual((old_mode, mode), ("pv49", "pipe53"))
+        self.assertTrue(torch.equal(old_ids, ids))
+        self.assertTrue(torch.equal(old, probs[..., :2051]))
+        self.assertEqual(tuple(probs.shape), (32, 8, 2064))
+        self.assertFalse(probs[..., 2051:].any())
 
     def test_generic_pipe_causal_groups(self):
         from qwen4_exp import qsa_generic as g

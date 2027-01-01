@@ -26,10 +26,10 @@ extern "C" __global__ __aicore__ void hc_gate(GM_ADDR x, GM_ADDR gate, GM_ADDR o
     LocalTensor<half> h(TPosition::VECCALC, 0, 4*N*2);
     auto f=h.ReinterpretCast<float>();
     auto v=f[N], a=f[2*N], b=f[3*N];
-    for(int i=0;i<4;i++) {
-        DataCopy(h[i*W],G[i*2048],W);
-        DataCopy(h[N+i*W],X[i*2048],W);
-    }
+    // 以 32 字节为单位，每路读取 512 个 half，跨过剩下的 1536 个。
+    // 四路在 UB 中连续排列，解码和批处理共用同一布局。
+    DataCopy(h,G,DataCopyParams{4,W/16,(2048-W)/16,0});
+    DataCopy(h[N],X,DataCopyParams{4,W/16,(2048-W)/16,0});
     syncPipe<HardEvent::MTE2_V>();
     Cast(v,h,RoundMode::CAST_NONE,N);
     Cast(a,h[N],RoundMode::CAST_NONE,N);

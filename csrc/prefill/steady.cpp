@@ -101,7 +101,10 @@ extern "C" __global__ __aicore__ void steady(GM_ADDR qp,GM_ADDR kp,GM_ADDR vp,GM
                 dot(s,q[i*D],tmp,fold,delta);
                 Cast(out[i*R],delta,RoundMode::CAST_NONE,R);
                 Cast(packed,s,RoundMode::CAST_NONE,W); syncv();
-                Cast(s,packed,RoundMode::CAST_NONE,W); syncv();
+                // 跨 8 行分段仍需按 FP16 状态续算。只有整条尾段的最后一步直接写出 packed。
+                if(t+i+1<n){
+                    Cast(s,packed,RoundMode::CAST_NONE,W); syncv();
+                }
             }
             fence<HardEvent::V_MTE3>();
             DataCopy(Y[start],out,DataCopyParams{count,R/16,0,static_cast<uint16_t>((h*D-R)/16)});

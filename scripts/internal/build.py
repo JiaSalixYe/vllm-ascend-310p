@@ -143,22 +143,14 @@ if __name__ == '__main__':
     manifests = [manifest]
     if os.getenv("BUILD_MOE") == "1":
         manifests.append("moe.sha256")
+    from artifacts import verify_native
+    arch, image = os.environ["BUILD_ARCH"], os.environ["BUILD_IMAGE"]
     for name in manifests:
-        if os.environ["BUILD_ARCH"] == "arm64":
-            from artifacts import verify_arm
-            template = configs / name
-            image = os.environ["BUILD_IMAGE"]
-            verify_arm(out, template, image, create=True)
-            if os.getenv("COMPARE_BUILD") == "1":
-                previous = Path("/first")
-                verify_arm(previous, template, image)
-                inventory = "arm64-" + name
-                first = (previous / inventory).read_text().splitlines()
-                second = (out / inventory).read_text().splitlines()
-                changed = [line.split()[1] for line in second if line not in first]
-                if changed:
-                    raise ValueError(f"ARM64 independent builds disagree: {', '.join(changed)}")
-        else:
-            for line in (configs / name).read_text().splitlines():
-                digest, path = line.split()
-                check(out / path, digest)
+        template = configs / name
+        verify_native(out, template, image, arch, create=True)
+        if os.getenv("COMPARE_BUILD") == "1":
+            previous = Path("/first")
+            verify_native(previous, template, image, arch)
+            inventory = arch + "-" + name
+            if (previous / inventory).read_bytes() != (out / inventory).read_bytes():
+                raise ValueError(f"{arch} independent builds disagree: {name}")

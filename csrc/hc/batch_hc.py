@@ -50,11 +50,12 @@ def norm(x,b,g,w):
         raise ValueError('invalid batch norm')
     scales=(2.0*torch.sigmoid(g.float()/4)).contiguous()
     y=torch.empty_like(x)
-    q=x.new_empty((n,4,2048),dtype=torch.float32)
     from vllm_ascend._310p.models.qwen4_exp import prefill
     fast = prefill.row_hc(n)
+    partial = fast and hc.HC_PARTIAL
+    q=x.new_empty((n,4,32 if partial else 2048),dtype=torch.float32)
     if fast:
-        prefill.launch_row(x, b, scales, 1, y, q)
+        prefill.launch_row(x, b, scales, 3 if partial else 1, y, q)
     else:
         launch('square',n,x,b,scales,y,q)
     inverse=(torch.rsqrt(q.mean(-1,keepdim=True)+1e-6)).contiguous()

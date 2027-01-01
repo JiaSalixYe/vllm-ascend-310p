@@ -467,31 +467,67 @@ esac
         expected = hashlib.sha256(json.dumps(pinned, sort_keys=True).encode()).hexdigest()
         template.write_text(f"{'0'*64}  gdn/kernel.o\n{expected}  gdn/kernel.json\n"
                             f"{artifacts.digest(model)}  model.py\n")
-        artifacts.verify_arm(output, template, "image", create=True)
-        artifacts.verify_arm(output, template, "image")
+        artifacts.verify_native(output, template, "image", "arm64", create=True)
+        artifacts.verify_native(output, template, "image", "arm64")
         with self.assertRaisesRegex(ValueError, "stale"):
-            artifacts.verify_arm(output, template, "other")
+            artifacts.verify_native(output, template, "other", "arm64")
         manifest = output / "arm64-artifacts-release.sha256"
         original = manifest.read_text()
         manifest.write_text(original.replace("kernel.o", "../../outside"))
         with self.assertRaisesRegex(ValueError, "mismatch"):
-            artifacts.verify_arm(output, template, "image")
+            artifacts.verify_native(output, template, "image", "arm64")
         manifest.write_text(original)
         model.write_text("changed")
         with self.assertRaisesRegex(ValueError, "model.py"):
-            artifacts.verify_arm(output, template, "image", create=True)
+            artifacts.verify_native(output, template, "image", "arm64", create=True)
         model.write_text("pass")
         original = meta.read_text()
         meta.write_text(json.dumps(dict(json.loads(original), blockDim=77)))
         with self.assertRaisesRegex(ValueError, "unexpected GDN"):
-            artifacts.verify_arm(output, template, "image", create=True)
+            artifacts.verify_native(output, template, "image", "arm64", create=True)
         meta.write_text(original)
         obj.write_bytes(obj.read_bytes() + b"changed")
         with self.assertRaisesRegex(ValueError, r"kernel\.json: GDN metadata .*kernel\.o"):
-            artifacts.verify_arm(output, template, "image")
+            artifacts.verify_native(output, template, "image", "arm64")
         obj.write_bytes(b"wrong")
         with self.assertRaisesRegex(ValueError, "AiCore"):
-            artifacts.verify_arm(output, template, "image")
+            artifacts.verify_native(output, template, "image", "arm64")
+
+    def test_optimized_inventory(self):
+        template = self.work / "artifacts.sha256"
+        sources = self.work / "kernels.sha256"
+        sources.write_text("inputs")
+        root = self.work / "out"
+        (root / "hc").mkdir(parents=True)
+        optimized = root / "hc/row80.o"
+        unchanged = root / "hc/wy54.o"
+        header = bytes.fromhex("7f454c4602010100000000000000000002002910")
+        optimized.write_bytes(header + b"new")
+        unchanged.write_bytes(header + b"original")
+        template.write_text(f"{'0'*64}  hc/row80.o\n{artifacts.digest(unchanged)}  hc/wy54.o\n")
+
+        def verify(create=False):
+            artifacts.verify_native(root, template, "image", "amd64", create=create)
+
+        verify(True)
+        verify()
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            artifacts.verify_native(root, template, "image", "other", create=True)
+        sources.write_text("changed")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            verify()
+        sources.write_text("inputs")
+        optimized.write_bytes(header + b"different")
+        with self.assertRaisesRegex(ValueError, "mismatch.*row80"):
+            verify()
+        original = template.read_text()
+        template.write_text(original.replace("0"*64, artifacts.digest(optimized)))
+        with self.assertRaisesRegex(ValueError, "old HC kernel"):
+            verify(True)
+        template.write_text(original)
+        unchanged.write_bytes(header + b"different")
+        with self.assertRaisesRegex(ValueError, "wy54.o"):
+            verify(True)
 
     def test_gdn_variant_and_missing_targets(self):
         vendor = self.work / "vendor"

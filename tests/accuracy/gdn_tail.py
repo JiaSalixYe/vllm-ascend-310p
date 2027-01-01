@@ -79,11 +79,14 @@ def check(gdn, prefill, rank, heads):
 
         kernel.reset_mock()
         run(part(0, 64, initial))
-        for obj, key, value in ((gdn, "OPTIMIZED", True), (gdn, "FUSED_GDN_TAIL", False),
-                                (prefill, "GENERIC_HC", False)):
+        for obj, key, value in ((gdn, "FUSED_GDN_TAIL", False), (prefill, "GENERIC_HC", False)):
             with patch.object(obj, key, value):
                 compare(run(part(64, 69, initial)), (rows[:, :5], states[5]))
         kernel.assert_not_called()
+        if heads == 16:
+            with patch.object(gdn, "OPTIMIZED", True), patch.object(prefill, "GENERIC_HC", False):
+                compare(run(part(64, 69, initial)), (rows[:, :5], states[5]))
+            kernel.assert_called_once_with("steady")
     equal(initial, original)
     print(f"device={rank} heads={heads} tails=63 continuations=11 packed=1 OK", flush=True)
 

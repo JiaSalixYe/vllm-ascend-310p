@@ -26,16 +26,28 @@
             Abs(absRow,raw,len);
             Cast<float,half>(work,raw,RoundMode::CAST_NONE,len);
             PipeBarrier<PIPE_V>();
+            // 每行极值独占 32 字节，最多使用 mx 到 reduce 之间 256 字节中的 128 字节。
+            // 归约仍共享 reduce 工作区，下一行必须等前一行完成。
+            constexpr uint32_t maxStride=16;
             for (uint32_t j=0;j<n;j++) {
-                ReduceMax<half>(mx,absRow[j*K],reduce,K,false);
-                PipeBarrier<PIPE_V>();
-                float high=static_cast<float>(mx.GetValue(0));
-                const float pts=high*FLOAT_RECIP_127;
-                pertokenLT_.SetValue(base+r+j,pts);
-                float scale=pts>DQ_MAX_EPS?1.0f/pts:0.0f;
-                Muls<float>(work[j*K],work[j*K],scale,K);
+                ReduceMax<half>(mx[j*maxStride],absRow[j*K],reduce,K,false);
                 PipeBarrier<PIPE_V>();
             }
+            SetFlag<HardEvent::V_S>(EVENT_ID0);
+            WaitFlag<HardEvent::V_S>(EVENT_ID0);
+            float inv[4];
+            for (uint32_t j=0;j<n;j++) {
+                float high=static_cast<float>(mx.GetValue(j*maxStride));
+                const float pts=high*FLOAT_RECIP_127;
+                pertokenLT_.SetValue(base+r+j,pts);
+                inv[j]=pts>DQ_MAX_EPS?1.0f/pts:0.0f;
+            }
+            // 标量已读完 mx 并写好行因子，后续缩放分属独立行，整组同步一次。
+            SetFlag<HardEvent::S_V>(EVENT_ID0);
+            WaitFlag<HardEvent::S_V>(EVENT_ID0);
+            for (uint32_t j=0;j<n;j++)
+                Muls<float>(work[j*K],work[j*K],inv[j],K);
+            PipeBarrier<PIPE_V>();
             Cast<int32_t,float>(q,work,RoundMode::CAST_RINT,len);
             SetDeqScale(static_cast<half>(1.f));
             PipeBarrier<PIPE_V>();

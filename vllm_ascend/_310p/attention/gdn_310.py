@@ -393,7 +393,7 @@ def _fused_gdn_tail(args, start, state):
     from vllm_ascend._310p.models.qwen4_exp import prefill
     from vllm_ascend._310p.ops.fla.l2norm import l2norm_310p
 
-    if not prefill.GENERIC_HC:
+    if not (OPTIMIZED or prefill.GENERIC_HC):
         return None
 
     v = args["v"][:, start:]
@@ -481,7 +481,7 @@ def _bounded_prefill(chunk, step, **args):
         out.append(y)
     # Preserve the native WY products and the checkpoint between body and
     # tail. A full recursive prefill changes both, even with FP32 state.
-    if v.device.type == "npu" and not OPTIMIZED and FUSED_GDN_TAIL:
+    if v.device.type == "npu" and FUSED_GDN_TAIL:
         fused = _fused_gdn_tail(args, body, state)
         if fused is not None:
             tail, end = fused

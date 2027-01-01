@@ -52,8 +52,8 @@ __aicore__ inline void gate80(GM_ADDR inp,GM_ADDR other,GM_ADDR output,int n){
 }
 
 // A core always owns the same HC stream. Keep gamma+1 resident for all rows.
-// Do not replace torch mean / eps / rsqrt: these have their own rounding.
-template<bool Affine>
+// 默认保留原始 FP32 平方和 Torch 归约。模式 3 仅在显式启用分组归约后使用。
+template<bool Affine, bool Partial=false>
 __aicore__ inline void norm80(GM_ADDR inp,GM_ADDR other,GM_ADDR scale,GM_ADDR output,GM_ADDR squares,int n){
     constexpr int W=2048;
     GlobalTensor<half> X,B,Y;
@@ -69,6 +69,8 @@ __aicore__ inline void norm80(GM_ADDR inp,GM_ADDR other,GM_ADDR scale,GM_ADDR ou
     LocalTensor<float> q(TPosition::VECCALC,90368,2*W);
     LocalTensor<float> a(TPosition::VECCALC,106752,W);
     LocalTensor<float> b(TPosition::VECCALC,114944,W);
+    constexpr int groups=W/64;
+    LocalTensor<float> means(TPosition::VECCALC,123136,2*groups);
     DataCopy(s,S,4*n);
     edge80<HardEvent::MTE2_S>();
     if constexpr(Affine){
@@ -84,6 +86,7 @@ __aicore__ inline void norm80(GM_ADDR inp,GM_ADDR other,GM_ADDR scale,GM_ADDR ou
         auto src=raw[(i&1)*2*W];
         auto y=dst[(i&1)*W];
         auto t=q[(i&1)*W];
+        auto m=means[(i&1)*groups];
         if(i>=2)WaitFlag<HardEvent::V_MTE2>(ev);
         DataCopy(src,X[lane*W],W);
         if constexpr(!Affine)DataCopy(src[W],B[(lane/4)*W],W);
@@ -104,10 +107,17 @@ __aicore__ inline void norm80(GM_ADDR inp,GM_ADDR other,GM_ADDR scale,GM_ADDR ou
         if constexpr(!Affine){
             v80(); Cast(a,y,RoundMode::CAST_NONE,W); v80();
             Mul(t,a,a,W);
+            if constexpr(Partial){
+                v80();
+                WholeReduceSum(m,t,64,groups,1,1,8);
+                v80();
+                Muls(m,m,1.f/64,groups);
+            }
         }
         edge80<HardEvent::V_MTE3>();
         DataCopy(Y[lane*W],y,W);
-        if constexpr(!Affine)DataCopy(Q[lane*W],t,W);
+        if constexpr(Partial)DataCopy(Q[lane*groups],m,groups);
+        else if constexpr(!Affine)DataCopy(Q[lane*W],t,W);
         if(i+2<n/2)SetFlag<HardEvent::MTE3_V>(ev);
         v80();
     }
@@ -124,5 +134,6 @@ extern "C" __global__ __aicore__ void row80(GM_ADDR x,GM_ADDR b,GM_ADDR s,GM_ADD
     if(mode==0)gate80(x,b,y,n);
     if(mode==1)norm80<false>(x,b,s,y,q,n);
     if(mode==2)norm80<true>(x,b,s,y,q,n);
+    if(mode==3)norm80<false,true>(x,b,s,y,q,n);
     PipeBarrier<PIPE_ALL>();
 }

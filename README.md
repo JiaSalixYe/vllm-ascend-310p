@@ -50,7 +50,7 @@ To [accelerate the generic path](docs/deployment.md#generic-fast), run `QWEN4_GE
 
 #### December 25 · Optional GDN tail fusion
 
-Run `./scripts/prepare.sh "$MODEL_DIR"` again after upgrading. The generic path supports [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail). It defaults to off. Dedicated TP2 keeps its existing computation.
+Run `./scripts/prepare.sh "$MODEL_DIR"` again after upgrading. The HC kernel interface has changed. Both dedicated TP2 and the generic path support [`QWEN4_GDN_TAIL=1`](docs/deployment.md#gdn-tail). It defaults to off. See the [ARM64 comparison](docs/taishan-2280-arm64.md#常规算子对照) for the later TP2 measurements.
 
 On two 310P3 chips at [`750a5cd57`](https://github.com/JiaSalixYe/vllm-ascend-310p/commit/750a5cd5791ce5bd3f659d9a90a6af472f003266), enabling fusion reduced time to first token from 0.435 s to 0.349 s for a 103-token prompt and from 0.862 s to 0.463 s on average for four concurrent 52-token prompts. Outputs matched across all 103 request pairs on the two paths. Dedicated TP2 decode throughput was 0.57%–1.82% lower than in the previous public revision. [Full comparison and known accuracy issues](docs/performance.md#gdn-tail)
 

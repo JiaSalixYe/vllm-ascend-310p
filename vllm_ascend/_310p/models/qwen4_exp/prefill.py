@@ -169,9 +169,7 @@ def convolve(x, w, n):
 def row_hc(n):
     # batch_hc validates the device, contiguous FP16 storage and pointers.
     # These are local rows after sequence partitioning, independent of TP.
-    if GENERIC_HC:
-        return 128 <= n <= 4096 and n % 128 == 0
-    return n in (1920, 2048) and optimized()
+    return (GENERIC_HC or optimized()) and 128 <= n <= 4096 and n % 128 == 0
 
 
 def launch_row(x, b, scales, mode, out, scratch):
