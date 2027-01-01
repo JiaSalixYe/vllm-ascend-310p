@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B · 310P3 TP2 验证记录
 
+2026-12-31 补充了[华为 TaiShan 2280 ARM64 双芯 TP2 实测](taishan-2280-arm64.md)。原版推理代码在短文复测中的首字中位数为 1.165 秒，解码中位数为 27.60 tok/s。下文各次历史测试仍按原有平台和日期记录。
+
 [部署与软件版本](deployment.md) · [实现边界](architecture.md) · [精度测试](../tests/accuracy/README.md)
 
 <a id="gdn-tail"></a>

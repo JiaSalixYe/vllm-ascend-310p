@@ -10,7 +10,7 @@
 |---|---|
 | x86-64，一张双芯卡 | 使用默认镜像和专用 TP2，无需设置额外变量。另有[通用路径实测配置](#generic-tp2-test) |
 | 只能取得 [nightly-releases-v0.34.0-310p](#release) | 在同一终端导出 `QWEN4_IMAGE=release`，首次准备时自动获取源码，也可以[手动下载](#release-source)。默认 MTP K=1，多步草稿请选[通用路径](#multi-chip) |
-| [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。release 已在 ARM64 虚拟机中进行无卡验证，尚未验证 ARM 实机推理 |
+| [ARM64](#主机架构) | 用相同命令在目标机选择原生镜像并编译。另见[华为 TaiShan 2280 上的双芯 TP2 实测与离线部署差异](taishan-2280-arm64.md) |
 | [通用路径加速](#generic-fast) | 按原步骤准备，启动前设置 `QWEN4_GENERIC_FAST=1`，可按需覆盖分块和并发。 |
 | [单机 4、8 或 16 芯](#multi-chip) | 例如四芯执行 `export QWEN4_TP=4`，保持 `QWEN4_PREFILL` 未设置。通用路径仅在双芯上跑过推理 |
 
@@ -97,14 +97,14 @@ export MODEL_DIR="$HOME/models/Qwen4-35B-A3B-w8a8"
 | Linux 主机 | Docker 平台 | 验证范围 |
 |---|---|---|
 | x86_64 | linux/amd64 | 两种镜像已在本机断网构建、完成 CPU 测试和挂载预检。双芯推理结果见[验证记录](performance.md) |
-| aarch64 | linux/arm64 | 实验性。QEMU 全系统模拟下使用 ARM64 Docker 和 release 镜像验证构建和挂载。未接入 310P |
+| aarch64 | linux/arm64 | 实验性。QEMU 全系统模拟验证构建和挂载，另有 [TaiShan 2280 双 310P3 推理记录](taishan-2280-arm64.md)。 |
 
 ARM64 主机需安装本机架构的驱动及 Ascend Docker Runtime。升级后请在目标机上重新运行 `./scripts/prepare.sh "$MODEL_DIR"`。脚本自动选择架构，release 的原生扩展与目标镜像中的原件核对。镜像仍须包含固定提交的源码和 310P 算子编译树。
 
 - **x86-64** 沿用仓库中按镜像固定的编译产物 SHA-256。
 - **ARM64** 使用相同的源码校验。脚本在两个干净的断网容器中依次编译，检查 AiCore 文件格式和 GDN 元数据，并逐文件比较两次的摘要。两次一致才切换构建目录，因此准备时间会更长。后续启动按构建目录内的 `arm64-*.sha256` 和 `.build` 记录核对文件、镜像与源码。换机后请重新构建，不要复制本地校验清单。
 
-本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。ARM 实机还需要验证驱动、设备通信和推理。
+本地记录能检测文件变化和编译结果不稳定，不能证明算子精度或防止产物和记录被同时篡改。请使用可信的源码与构建目录。在其他 ARM 实机部署时仍需验证本机驱动、设备通信和推理。
 
 ### 默认镜像
 
@@ -145,7 +145,7 @@ nightly 标签会变动。请优先使用 `./scripts/prepare.sh --image-ref` 打
 
 **ARM64 无卡环境**　QEMU 虚拟机运行 Linux 5.15.0-208-generic、Docker 29.1.3、overlayfs 和 runc。首选 ARM64 镜像内为 CANN 9.3.0.P031、Python 3.12.13、torch 2.13.0+cpu、torch-npu 2.13.0.post1+dev20261216、transformers 5.19.0、vLLM 0.34.0+empty 和 vLLM-Ascend 0.34.0rc2.dev199+g5ff8a733c。
 
-使用上述 ARM64 镜像从空构建目录执行 `prepare.sh --offline`，21 个权重分片、两轮独立编译、35 项 CPU 测试和 TP2/4/8/16 容器挂载检查通过。测试进程检测到转置矩阵乘法异常，自动关闭了 MKLDNN。TP2 的 CPU/Gloo 测试也通过。另用只缺少 `ascend/__init__.py` 的副本运行 `serve.sh --check`，重建后入口文件与固定源码逐字节相同，再次检查不会重复编译。真实 ARM 主机上的 NPU 推理仍待验证。
+使用上述 ARM64 镜像从空构建目录执行 `prepare.sh --offline`，21 个权重分片、两轮独立编译、35 项 CPU 测试和 TP2/4/8/16 容器挂载检查通过。测试进程检测到转置矩阵乘法异常，自动关闭了 MKLDNN。TP2 的 CPU/Gloo 测试也通过。另用只缺少 `ascend/__init__.py` 的副本运行 `serve.sh --check`，重建后入口文件与固定源码逐字节相同，再次检查不会重复编译。这次虚拟机验证未接入 NPU。2026-12-31 的真实 ARM 主机使用了不同的 [release 快照](taishan-2280-arm64.md)。
 
 以下是历史测试，当前版本已经禁止 EP 和 MTP 同时开启。2026-12-22 复用上述 ARM64 构建产物，加载覆盖清单 `953c166be915`，默认 TP2 和通用 TP2/4/8/16 的 `--check` 均通过。通用组同时设置 K=2、目标图、草稿图、EP、前缀缓存、最大长度 65536 和并发上限 4，检查了版本、文件完整性与容器内插件入口。另通过 72 项 CPU 测试、`--cache` 和 2、4、8、16 进程 Gloo 测试。虚拟机没有挂载 NPU，未在 ARM 上启动推理服务或验证 HCCL。
 

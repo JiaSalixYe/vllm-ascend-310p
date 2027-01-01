@@ -16,7 +16,7 @@
 |---|---|---|
 | x86-64 双芯 | 默认 TP2 专用路径，P96 | 默认镜像已实测推理与性能 |
 | [通用多芯](docs/deployment.md#multi-chip) | 设 `QWEN4_TP=4`、`8` 或 `16`，按芯片数计算 | 两套镜像均通过离线预检。实机仅测过 `QWEN4_PATH=generic` 强制通用 TP2 |
-| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | 已在 ARM64 虚拟机验证 release 无卡部署，未验证 ARM 实机推理 |
+| [ARM64](docs/deployment.md#主机架构) | 自动选择原生镜像，在目标机串行编译两次并比对产物 | [华为 TaiShan 2280、双 310P3 实测](docs/taishan-2280-arm64.md)。离线 release 快照下原版 TP2 输入 46、输出 256 个 token，解码中位数 27.60 tok/s。 |
 | [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | 准备前执行 `export QWEN4_IMAGE=release`，脚本自动准备源码 | x86-64 通用 TP2 的 K=1 分别实测 64K 和四并发，早期版本另测过 K=3 |
 
 ### 快速开始

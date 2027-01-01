@@ -16,7 +16,7 @@ The default setup runs one text request at a time on two 310P3 chips in one Atla
 |---|---|---|
 | x86-64, two chips | Dedicated TP2 with P96 by default | Inference and throughput measured on the default image |
 | [Generic multi-chip](docs/deployment.md#multi-chip) | Set `QWEN4_TP` to `4`, `8` or `16`. TP counts chips. | Offline checks passed on both images. Hardware testing used only TP2 with `QWEN4_PATH=generic` |
-| [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | Release image tested in an ARM64 VM without NPUs. Inference on ARM hardware remains unverified |
+| [ARM64](docs/deployment.md#主机架构) | Select the native image automatically and compare two clean builds on the target host. | [Huawei TaiShan 2280, dual 310P3](docs/taishan-2280-arm64.md) with an offline release snapshot. The original TP2 path reached 27.60 tok/s median decode on a 46-token prompt with 256 output tokens. |
 | [nightly-releases-v0.34.0-310p](docs/deployment.md#release) | Run `export QWEN4_IMAGE=release` before preparation. Source setup is automatic | Generic TP2 on x86-64 with K=1, separate 64K and four-request runs. An earlier revision also tested K=3 |
 
 ### Quick start
